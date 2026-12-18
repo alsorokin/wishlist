@@ -1,0 +1,198 @@
+const $ = (selector) => document.querySelector(selector);
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
+const normalized = (title) => title.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+const storeName = (store) => store === "steam" ? "Steam" : "GOG";
+let games = [];
+let prices = {};
+let results = [];
+let linkGame = null;
+let refreshVersion = 0;
+
+async function api(path, options = {}) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function post(path, body) {
+  return api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+function notice(message, error = false) {
+  $("#notice").textContent = message;
+  $("#notice").className = error ? "error" : "";
+}
+
+function priceMarkup(price) {
+  if (!price) return '<span class="price-subtle">Checking price…</span>';
+  if (price.status === "error") return '<span class="price-subtle">Couldn’t load price</span>';
+  if (price.status === "unavailable") return '<span class="price-subtle">Price unavailable</span>';
+  if (price.status === "free") return '<span class="price">Free</span>';
+  const money = (amount) => {
+    try {
+      return escapeHtml(new Intl.NumberFormat("en-US", {
+        style: "currency", currency: price.currency,
+      }).format(amount / 100));
+    } catch {
+      return `${escapeHtml(price.currency)} ${(amount / 100).toFixed(2)}`;
+    }
+  };
+  const final = money(price.final);
+  const initial = money(price.initial);
+  return `<span class="price">${final}</span>${price.discount > 0 ? `<span class="original">${initial}</span><span class="discount">−${price.discount}%</span>` : ""}`;
+}
+
+function largestDiscount(game, currentPrices) {
+  return Math.max(0, ...game.offers.map((offer) => {
+    const price = currentPrices[`${game.id}:${offer.store}`];
+    return price?.status === "priced" ? price.discount || 0 : 0;
+  }));
+}
+
+function sortedGames(list, currentPrices, mode) {
+  const newestFirst = (a, b) => (b.created_at || "").localeCompare(a.created_at || "") || b.id - a.id;
+  return [...list].sort((a, b) => {
+    if (mode === "alphabetical") {
+      return a.title.localeCompare(b.title, "en", { sensitivity: "base", numeric: true }) || newestFirst(a, b);
+    }
+    if (mode === "sales") return largestDiscount(b, currentPrices) - largestDiscount(a, currentPrices) || newestFirst(a, b);
+    return newestFirst(a, b);
+  });
+}
+
+function render() {
+  $("#count").textContent = games.length;
+  $("#empty").hidden = games.length > 0;
+  $("#games").innerHTML = sortedGames(games, prices, $("#sort").value).map((game) => {
+    const discount = largestDiscount(game, prices);
+    const saleLabel = discount > 0 ? `<span class="sale-label">${escapeHtml(discount)}% off!</span>` : "";
+    const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
+    const offers = game.offers.map((offer) => `
+      <div class="offer"><a class="store-name" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer"><span class="store-icon ${offer.store}">${offer.store === "steam" ? "S" : "G"}</span>${storeName(offer.store)} <span class="external">↗</span></a>
+        <div class="offer-price">${priceMarkup(prices[`${game.id}:${offer.store}`])}</div>
+        ${game.offers.length > 1 ? `<button class="unlink" data-unlink="${game.id}" data-store="${offer.store}" title="Unlink ${storeName(offer.store)}" aria-label="Unlink ${storeName(offer.store)}">×</button>` : ""}
+      </div>`).join("");
+    return `<article class="card"><div class="cover">${image}${saleLabel}<button class="remove" data-remove="${game.id}" aria-label="Remove ${escapeHtml(game.title)}" title="Remove game">×</button></div>
+      <div class="card-body"><div class="game-kicker">YOUR WISHLIST</div><h3>${escapeHtml(game.title)}</h3><div class="offers">${offers}</div>
+      ${game.offers.length < 2 ? `<button class="link-store" data-link="${game.id}">＋ Link ${game.offers[0]?.store === "steam" ? "GOG" : "Steam"} listing</button>` : ""}</div></article>`;
+  }).join("");
+}
+
+async function load() {
+  const data = await api("/api/wishlist");
+  games = data.games;
+  $("#country").value = data.country;
+  render();
+}
+
+async function refreshPrices() {
+  const version = ++refreshVersion;
+  prices = {};
+  render();
+  $("#refresh").disabled = true;
+  try {
+    const data = await api("/api/prices");
+    if (version !== refreshVersion) return;
+    prices = data.prices;
+    render();
+    notice(`Prices checked for ${data.country} just now.`);
+  } catch (error) {
+    if (version === refreshVersion) notice(error.message, true);
+  } finally {
+    if (version === refreshVersion) $("#refresh").disabled = false;
+  }
+}
+
+function openSearch(game = null) {
+  linkGame = game;
+  results = [];
+  $("#dialog-title").textContent = game ? `Link a listing` : "Add a game";
+  $("#dialog-description").textContent = game
+    ? `Choose the matching ${game.offers[0].store === "steam" ? "GOG" : "Steam"} edition for “${game.title}”.`
+    : "Search Steam and GOG. Exact title matches are linked automatically; you can also link editions manually.";
+  $("#search-input").value = game ? game.title : "";
+  $("#results").innerHTML = "";
+  $("#search-status").textContent = "";
+  $("#search-dialog").showModal();
+  $("#search-input").focus();
+  if (game) $("#search-form").requestSubmit();
+}
+
+$("#open-search").addEventListener("click", () => openSearch());
+$("#empty-search").addEventListener("click", () => openSearch());
+$("#close-search").addEventListener("click", () => $("#search-dialog").close());
+$("#refresh").addEventListener("click", refreshPrices);
+$("#sort").addEventListener("change", render);
+
+$("#country-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await post("/api/settings", { country: $("#country").value });
+    await load();
+    await refreshPrices();
+  } catch (error) { notice(error.message, true); }
+});
+
+$("#search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("#search-status").textContent = "Searching both stores…";
+  $("#results").innerHTML = "";
+  try {
+    const data = await api(`/api/search?q=${encodeURIComponent($("#search-input").value.trim())}`);
+    results = linkGame ? data.results.filter((item) => !linkGame.offers.some((offer) => offer.store === item.store)) : data.results;
+    $("#search-status").textContent = data.errors.length
+      ? `Couldn’t search ${data.errors.map(storeName).join(" and ")}. Please try again.`
+      : results.length ? `${results.length} results` : "No results found. Try another search.";
+    $("#results").innerHTML = results.map((item, index) => `<div class="result">
+      ${/^https:\/\//.test(item.image) ? `<img src="${escapeHtml(item.image)}" alt="">` : '<div class="result-placeholder">✳</div>'}
+      <div><strong>${escapeHtml(item.title)}</strong><small>${storeName(item.store)}</small></div>
+      <button class="small-button" data-result="${index}">${linkGame ? "Link" : "Add"} ＋</button></div>`).join("");
+  } catch (error) { $("#search-status").textContent = error.message; }
+});
+
+$("#results").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-result]");
+  if (!button) return;
+  button.disabled = true;
+  const item = results[Number(button.dataset.result)];
+  try {
+    let warning = "";
+    if (linkGame) {
+      await post(`/api/games/${linkGame.id}/offers`, item);
+    } else {
+      const created = await post("/api/games", item);
+      const matches = results.filter((candidate) => candidate.store !== item.store && normalized(candidate.title) === normalized(item.title));
+      if (matches.length === 1) {
+        try { await post(`/api/games/${created.id}/offers`, matches[0]); }
+        catch (error) { warning = `Game added, but the matching listing could not be linked: ${error.message}`; }
+      }
+    }
+    $("#search-dialog").close();
+    await load();
+    await refreshPrices();
+    if (warning) notice(warning, true);
+  } catch (error) {
+    $("#search-status").textContent = error.message;
+    button.disabled = false;
+  }
+});
+
+$("#games").addEventListener("click", async (event) => {
+  const remove = event.target.closest("[data-remove]");
+  const link = event.target.closest("[data-link]");
+  const unlink = event.target.closest("[data-unlink]");
+  if (link) return openSearch(games.find((game) => game.id === Number(link.dataset.link)));
+  if (!remove && !unlink) return;
+  const game = games.find((entry) => entry.id === Number((remove || unlink).dataset[remove ? "remove" : "unlink"]));
+  if (remove && !confirm(`Remove “${game.title}” from your wishlist?`)) return;
+  try {
+    await api(remove ? `/api/games/${game.id}` : `/api/games/${game.id}/offers/${unlink.dataset.store}`, { method: "DELETE" });
+    await load();
+    await refreshPrices();
+  } catch (error) { notice(error.message, true); }
+});
+
+load().then(refreshPrices).catch((error) => notice(error.message, true));

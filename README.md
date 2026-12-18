@@ -1,0 +1,31 @@
+# Checkpoint
+
+A personal, local game wishlist for Steam and GOG. Search for games, add them to your list, and see current prices and discounts for a selected country.
+
+## Run
+
+Requires Python 3.9 or newer; no packages or API keys are needed.
+
+```sh
+python3 app.py
+```
+
+Open <http://localhost:8000>. Stop the server with Ctrl+C. Your wishlist and country setting are stored in `wishlist.db` next to the app. Back up this file to keep your data. Set `WISHLIST_DB` to use a different database path, or `PORT` to change the listening port. The server listens only on localhost and is intended for personal use, not public deployment.
+
+## Using the wishlist
+
+- Enter a two-letter country code such as `US` or `DE` and select **Save**. Steam and GOG determine the currency and availability; the country code is not a currency conversion.
+- Search for a game and select **Add**. When the search returns one exact title match on the other store, it is linked automatically. Otherwise use **Link listing** to select the corresponding edition manually. You can unlink an incorrect match.
+- Prices are fetched from the stores when the page loads, after changes, and when you select **Refresh prices**. A missing price or failed request is shown explicitly rather than treated as a sale. Follow the store link to confirm the final price and availability.
+- Sort by **Date added** (newest first), **Largest sales first** (highest discount percentage across linked stores), or **Alphabetical** (A–Z). Equal discounts use newest-first order; games without a known sale follow discounted games.
+
+The app uses public, undocumented store endpoints; they can change, rate-limit requests, or return different availability based on region. Steam and GOG may use different currencies. Prices are formatted consistently without converting currencies or claiming one store is cheaper. Country codes are checked for format, not whether a store supports that region.
+
+Notifications and wishlist import are intentionally not included.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+node --test tests/test_prices.js
+```
