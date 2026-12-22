@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("WISHLIST_DB", ROOT / "wishlist.db"))
 PORT = int(os.environ.get("PORT", "8000"))
 STORES = ("steam", "gog", "epic")
+STORE_REQUESTS = {store: threading.BoundedSemaphore(3) for store in STORES}
 
 
 def connect():
@@ -63,11 +65,20 @@ def get_country(db):
 
 
 def fetch_json(url, params):
+    host = urlparse(url).hostname
+    store = {
+        "store.steampowered.com": "steam",
+        "api.steampowered.com": "steam",
+        "api.gog.com": "gog",
+        "catalog.gog.com": "gog",
+    }.get(host)
+    if not store:
+        raise ValueError("Unknown store endpoint.")
     request = Request(url + "?" + urlencode(params), headers={
         "User-Agent": "LocalGameWishlist/1.0",
         "Accept": "application/json",
     })
-    with urlopen(request, timeout=8) as response:
+    with STORE_REQUESTS[store], urlopen(request, timeout=8) as response:
         return json.load(response)
 
 
@@ -79,7 +90,7 @@ def fetch_graphql(query, variables):
                           "Accept": "application/json",
                           "Content-Type": "application/json",
                       }, method="POST")
-    with urlopen(request, timeout=8) as response:
+    with STORE_REQUESTS["epic"], urlopen(request, timeout=8) as response:
         return json.load(response)
 
 
@@ -102,7 +113,7 @@ def steam_profile_id(source):
         raise ValueError("Enter a SteamID64 or a Steam Community profile URL.")
     url = f"https://steamcommunity.com/id/{vanity.group(1)}/?xml=1"
     request = Request(url, headers={"User-Agent": "LocalGameWishlist/1.0", "Accept": "application/xml"})
-    with build_opener(NoRedirect()).open(request, timeout=8) as response:
+    with STORE_REQUESTS["steam"], build_opener(NoRedirect()).open(request, timeout=8) as response:
         xml = response.read(1024 * 1024 + 1)
     if len(xml) > 1024 * 1024 or b"<!DOCTYPE" in xml.upper():
         raise ValueError("Steam returned an invalid profile response.")

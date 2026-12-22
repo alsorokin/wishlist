@@ -1,4 +1,5 @@
 import io
+import concurrent.futures
 import json
 import tempfile
 import threading
@@ -13,6 +14,53 @@ import app
 
 
 class StoreTests(unittest.TestCase):
+    def test_store_request_limits_are_shared_and_independent(self):
+        release = threading.Event()
+        ready = threading.Event()
+        lock = threading.Lock()
+        active = {"steam": 0, "gog": 0, "epic": 0}
+        peak = active.copy()
+
+        def open_request(request, timeout):
+            host = request.host
+            store = ("steam" if host in ("store.steampowered.com", "api.steampowered.com", "steamcommunity.com")
+                     else "gog" if host == "api.gog.com" else "epic")
+            with lock:
+                active[store] += 1
+                peak[store] = max(peak[store], active[store])
+                if active["steam"] == 3 and active["gog"] == 1 and active["epic"] == 1:
+                    ready.set()
+            try:
+                if not release.wait(5):
+                    raise TimeoutError("Test request timed out")
+                body = (b"<profile><steamID64>76561198000000000</steamID64></profile>"
+                        if host == "steamcommunity.com" else b"{}")
+                return io.BytesIO(body)
+            finally:
+                with lock:
+                    active[store] -= 1
+
+        with patch("app.urlopen", side_effect=open_request), patch("app.build_opener") as opener:
+            opener.return_value.open.side_effect = open_request
+            with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+                futures = [
+                    pool.submit(app.fetch_json, "https://store.steampowered.com/api/appdetails", {}),
+                    pool.submit(app.fetch_json, "https://api.steampowered.com/wishlist", {}),
+                    pool.submit(app.steam_profile_id, "https://steamcommunity.com/id/example"),
+                    pool.submit(app.fetch_json, "https://store.steampowered.com/api/storesearch", {}),
+                    pool.submit(app.fetch_json, "https://api.gog.com/products", {}),
+                    pool.submit(app.fetch_graphql, "query { test }", {}),
+                ]
+                try:
+                    self.assertTrue(ready.wait(3), "Requests to separate stores did not run independently")
+                    with lock:
+                        self.assertEqual(active, {"steam": 3, "gog": 1, "epic": 1})
+                finally:
+                    release.set()
+                for future in futures:
+                    future.result(timeout=5)
+        self.assertEqual(peak, {"steam": 3, "gog": 1, "epic": 1})
+
     @patch("app.fetch_graphql")
     def test_epic_search_and_validation(self, graphql):
         graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [{
@@ -218,6 +266,22 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/settings", {"country": "US"}, headers={
             "Content-Type": "application/json", "Origin": "https://example.com",
         })[0], 403)
+
+    @patch("app.get_price")
+    def test_single_price_refresh_only_fetches_requested_offer(self, get_price):
+        steam = {"store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": ""}
+        gog = {"store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game"}
+        game_id = self.request("/api/games", steam)[1]["id"]
+        self.request(f"/api/games/{game_id}/offers", gog)
+        get_price.return_value = {"status": "priced", "final": 500}
+        status, result = self.request(f"/api/prices/{game_id}/gog")
+        self.assertEqual((status, result["key"], result["price"]["final"]), (200, f"{game_id}:gog", 500))
+        get_price.assert_called_once_with(
+            {"store": "gog", "product_id": "20", "slug": "game", "title": "Game"}, "US"
+        )
+        self.assertEqual(self.request(f"/api/prices/{game_id}/epic")[0], 404)
+        get_price.side_effect = OSError("offline")
+        self.assertEqual(self.request(f"/api/prices/{game_id}/steam")[1]["price"], {"status": "error"})
 
     @patch("app.import_product")
     @patch("app.steam_wishlist")

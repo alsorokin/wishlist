@@ -154,4 +154,169 @@ test("import submits the selected store and reports the result", async () => {
   assert.match(elements.get("#import-status").textContent, /Added 2, linked 1 existing games, found 4 matching store listings, already present 3, unavailable 1/);
   assert.match(elements.get("#import-status").textContent, /1 store searches failed/);
   assert.equal(elements.get("#import-submit").disabled, false);
+  assert.equal(calls.some((call) => call.path.startsWith("/api/prices")), false);
+});
+
+test("prices load only on explicit refresh, not startup, add, link, or region change", async () => {
+  const calls = [];
+  const ui = new Map();
+  let country = "US";
+  let wishlist = [];
+  let releasePrice;
+  const fresh = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (!ui.has(selector)) ui.set(selector, {
+          listeners: {},
+          addEventListener(event, listener) { this.listeners[event] = listener; },
+          close() {}, showModal() {}, focus() {}, requestSubmit() {},
+        });
+        return ui.get(selector);
+      },
+    },
+    fetch: async (path, options = {}) => {
+      calls.push(path);
+      let data = {};
+      if (path === "/api/wishlist") data = { games: wishlist, country };
+      else if (path === "/api/settings") {
+        country = JSON.parse(options.body).country.toUpperCase();
+        data = { country };
+      } else if (path === "/api/games") {
+        wishlist = [{ id: 1, title: "Game", image: "", offers: [{ store: "steam", url: "" }] }];
+        data = { id: 1 };
+      } else if (path === "/api/games/1/offers") {
+        wishlist[0].offers.push({ store: "gog", url: "" });
+      } else if (path === "/api/prices") {
+        if (releasePrice) await new Promise((resolve) => { releasePrice = resolve; });
+        data = { country, prices: { "1:steam": { status: "priced", currency: "USD", initial: 100, final: 100 } } };
+      }
+      return { ok: true, json: async () => data };
+    },
+  });
+  vm.runInContext(fs.readFileSync("static/app.js", "utf8"), fresh);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["/api/wishlist"]);
+  vm.runInContext('results = [{ store: "steam", title: "Game" }]', fresh);
+  const button = { dataset: { result: "0" } };
+  await ui.get("#results").listeners.click({ target: { closest: () => button } });
+  assert.match(ui.get("#games").innerHTML, /Select Refresh prices/);
+  vm.runInContext('linkGame = games[0]; results = [{ store: "gog", title: "Game" }]', fresh);
+  await ui.get("#results").listeners.click({ target: { closest: () => button } });
+  assert.equal(calls.some((path) => path.startsWith("/api/prices")), false);
+  await ui.get("#refresh").listeners.click();
+  assert.equal(calls.filter((path) => path === "/api/prices").length, 1);
+  assert.match(ui.get("#games").innerHTML, /\$1\.00/);
+  ui.get("#country").value = "DE";
+  await ui.get("#country-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.filter((path) => path.startsWith("/api/prices")).length, 1);
+  assert.doesNotMatch(ui.get("#games").innerHTML, /\$1\.00/);
+  assert.match(ui.get("#games").innerHTML, /Select Refresh prices/);
+  releasePrice = true;
+  const pending = ui.get("#refresh").listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  ui.get("#country").value = "FR";
+  await ui.get("#country-form").listeners.submit({ preventDefault() {} });
+  releasePrice();
+  await pending;
+  assert.doesNotMatch(ui.get("#games").innerHTML, /\$1\.00/);
+  assert.equal(ui.get("#refresh").disabled, false);
+});
+
+test("refreshing one listing preserves other prices and handles failures", async () => {
+  vm.runInContext(`
+    currentCountry = "US";
+    games = [{ id: 8, title: "Game", image: "", offers: [
+      { store: "steam", product_id: "10", url: "" }, { store: "gog", product_id: "20", url: "" }
+    ] }];
+    prices = {
+      "8:steam": { status: "priced", currency: "USD", initial: 1000, final: 1000 },
+      "8:gog": { status: "priced", currency: "USD", initial: 2000, final: 2000 }
+    };
+    render();
+  `, context);
+  const cards = elements.get("#games");
+  assert.match(cards.innerHTML, /aria-label="Refresh Steam price for Game"/);
+  const paths = [];
+  let release;
+  context.fetch = async (path) => {
+    paths.push(path);
+    await new Promise((resolve) => { release = resolve; });
+    return { ok: true, json: async () => ({
+      country: "US", key: "8:steam",
+      price: { status: "priced", currency: "USD", initial: 1000, final: 500, discount: 50 },
+    }) };
+  };
+  const button = { dataset: { refreshOffer: "8", store: "steam" } };
+  const click = () => cards.listeners.click({ target: { closest: (selector) =>
+    selector === "[data-refresh-offer]" ? button : null } });
+  const pending = click();
+  assert.match(cards.innerHTML, /Checking price…/);
+  await click();
+  assert.deepEqual(paths, ["/api/prices/8/steam"]);
+  release();
+  await pending;
+  assert.match(cards.innerHTML, /\$5\.00/);
+  assert.match(cards.innerHTML, /\$20\.00/);
+  assert.match(cards.innerHTML, /50% off!/);
+  context.fetch = async () => { throw new Error("offline"); };
+  await click();
+  assert.match(cards.innerHTML, /Couldn’t load price/);
+  assert.match(cards.innerHTML, /\$20\.00/);
+});
+
+test("a full refresh supersedes a pending single refresh", async () => {
+  vm.runInContext(`
+    currentCountry = "US";
+    games = [{ id: 9, title: "Game", image: "", offers: [{ store: "steam", product_id: "10", url: "" }] }];
+    prices = {};
+    render();
+  `, context);
+  let release;
+  context.fetch = async (path) => {
+    if (path === "/api/prices/9/steam") {
+      await new Promise((resolve) => { release = resolve; });
+      return { ok: true, json: async () => ({ country: "US", price: { status: "free" } }) };
+    }
+    return { ok: true, json: async () => ({ country: "US", prices: {
+      "9:steam": { status: "priced", currency: "USD", initial: 100, final: 100 },
+    } }) };
+  };
+  const button = { dataset: { refreshOffer: "9", store: "steam" } };
+  const pending = elements.get("#games").listeners.click({ target: { closest: (selector) =>
+    selector === "[data-refresh-offer]" ? button : null } });
+  await elements.get("#refresh").listeners.click();
+  release();
+  await pending;
+  assert.match(elements.get("#games").innerHTML, /\$1\.00/);
+  assert.doesNotMatch(elements.get("#games").innerHTML, />Free</);
+});
+
+test("a region change discards an in-flight single price", async () => {
+  vm.runInContext(`
+    currentCountry = "US";
+    games = [{ id: 9, title: "Game", image: "", offers: [{ store: "steam", product_id: "10", url: "" }] }];
+    prices = {};
+    render();
+  `, context);
+  let release;
+  context.fetch = async (path) => {
+    if (path === "/api/prices/9/steam") {
+      await new Promise((resolve) => { release = resolve; });
+      return { ok: true, json: async () => ({ country: "US", price: { status: "free" } }) };
+    }
+    return { ok: true, json: async () => path === "/api/settings" ? { country: "DE" } : {
+      country: "DE", games: [{ id: 9, title: "Game", image: "", offers: [
+        { store: "steam", product_id: "10", url: "" },
+      ] }],
+    } };
+  };
+  const button = { dataset: { refreshOffer: "9", store: "steam" } };
+  const pending = elements.get("#games").listeners.click({ target: { closest: (selector) =>
+    selector === "[data-refresh-offer]" ? button : null } });
+  elements.get("#country").value = "DE";
+  await elements.get("#country-form").listeners.submit({ preventDefault() {} });
+  release();
+  await pending;
+  assert.match(elements.get("#games").innerHTML, /Select Refresh prices/);
+  assert.doesNotMatch(elements.get("#games").innerHTML, />Free</);
 });

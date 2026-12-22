@@ -4,11 +4,15 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 })[char]);
 const normalized = (title) => title.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 const storeName = (store) => store === "steam" ? "Steam" : store === "gog" ? "GOG" : "Epic Games";
+const refreshIcon = '<svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>';
 let games = [];
 let prices = {};
 let results = [];
 let linkGame = null;
 let refreshVersion = 0;
+let refreshing = false;
+const refreshingOffers = new Map();
+let currentCountry = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, options);
@@ -26,8 +30,9 @@ function notice(message, error = false) {
   $("#notice").className = error ? "error" : "";
 }
 
-function priceMarkup(price) {
-  if (!price) return '<span class="price-subtle">Checking price…</span>';
+function priceMarkup(price, pending = false) {
+  if (pending) return '<span class="price-subtle">Checking price…</span>';
+  if (!price) return `<span class="price-subtle">${refreshing ? "Checking price…" : "Select Refresh prices"}</span>`;
   if (price.status === "error") return '<span class="price-subtle">Couldn’t load price</span>';
   if (price.status === "unavailable") return '<span class="price-subtle">Price unavailable</span>';
   if (price.status === "free") return '<span class="price">Free</span>';
@@ -72,7 +77,8 @@ function render() {
     const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
     const offers = game.offers.map((offer) => `
       <div class="offer"><a class="store-name" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer"><span class="store-icon ${offer.store}">${offer.store === "steam" ? "S" : offer.store === "gog" ? "G" : "E"}</span>${storeName(offer.store)} <span class="external">↗</span></a>
-        <div class="offer-price">${priceMarkup(prices[`${game.id}:${offer.store}`])}</div>
+        <div class="offer-price">${priceMarkup(prices[`${game.id}:${offer.store}`], refreshingOffers.has(`${game.id}:${offer.store}`))}</div>
+        <button class="refresh-offer" data-refresh-offer="${game.id}" data-store="${offer.store}" title="Refresh ${storeName(offer.store)} price" aria-label="Refresh ${storeName(offer.store)} price for ${escapeHtml(game.title)}" ${refreshing || refreshingOffers.has(`${game.id}:${offer.store}`) ? "disabled" : ""}>${refreshIcon}</button>
         ${game.offers.length > 1 ? `<button class="unlink" data-unlink="${game.id}" data-store="${offer.store}" title="Unlink ${storeName(offer.store)}" aria-label="Unlink ${storeName(offer.store)}">×</button>` : ""}
       </div>`).join("");
     return `<article class="card"><div class="cover">${image}${saleLabel}<button class="remove" data-remove="${game.id}" aria-label="Remove ${escapeHtml(game.title)}" title="Remove game">×</button></div>
@@ -84,12 +90,15 @@ function render() {
 async function load() {
   const data = await api("/api/wishlist");
   games = data.games;
+  currentCountry = data.country;
   $("#country").value = data.country;
   render();
 }
 
 async function refreshPrices() {
   const version = ++refreshVersion;
+  refreshing = true;
+  refreshingOffers.clear();
   prices = {};
   render();
   $("#refresh").disabled = true;
@@ -102,16 +111,40 @@ async function refreshPrices() {
   } catch (error) {
     if (version === refreshVersion) notice(error.message, true);
   } finally {
-    if (version === refreshVersion) $("#refresh").disabled = false;
-  }
-
-  async function refreshOffer(gameId, store) {
-    try {
-      const data = await api(`/api/prices/${gameId}/${store}`);
-      prices[data.key] = data.price;
+    if (version === refreshVersion) {
+      refreshing = false;
+      $("#refresh").disabled = false;
       render();
-    } catch {
-      prices[`${gameId}:${store}`] = { status: "error" };
+    }
+  }
+}
+
+async function refreshOffer(gameId, store) {
+  const game = games.find((entry) => entry.id === gameId);
+  const offer = game?.offers.find((entry) => entry.store === store);
+  const key = `${gameId}:${store}`;
+  if (!offer || refreshing || refreshingOffers.has(key)) return;
+  const request = { version: refreshVersion, productId: offer.product_id };
+  refreshingOffers.set(key, request);
+  render();
+  const isCurrent = () => refreshingOffers.get(key) === request && request.version === refreshVersion &&
+    games.some((entry) => entry.id === gameId && entry.offers.some(
+      (item) => item.store === store && item.product_id === request.productId
+    ));
+  try {
+    const data = await api(`/api/prices/${gameId}/${store}`);
+    if (isCurrent()) {
+      if (data.country === currentCountry) prices[key] = data.price;
+      else {
+        prices[key] = { status: "error" };
+        notice("Region changed in another session. Reload the page before checking prices.", true);
+      }
+    }
+  } catch {
+    if (isCurrent()) prices[key] = { status: "error" };
+  } finally {
+    if (refreshingOffers.get(key) === request) {
+      refreshingOffers.delete(key);
       render();
     }
   }
@@ -175,7 +208,6 @@ $("#import-form").addEventListener("submit", async (event) => {
       (result.ambiguous_empty ? " Steam returned no items: the wishlist may be empty or private." : "");
     $("#import-status").textContent = summary;
     await load();
-    await refreshPrices();
     notice(summary, result.failed > 0 || result.cover_failed > 0 || result.match_failed > 0 || result.ambiguous_empty);
   } catch (error) {
     $("#import-status").textContent = error.message;
@@ -187,9 +219,17 @@ $("#import-form").addEventListener("submit", async (event) => {
 $("#country-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    await post("/api/settings", { country: $("#country").value });
+    const previousCountry = currentCountry;
+    const settings = await post("/api/settings", { country: $("#country").value });
+    if (settings.country !== previousCountry) {
+      ++refreshVersion;
+      refreshing = false;
+      refreshingOffers.clear();
+      $("#refresh").disabled = false;
+      prices = {};
+      notice("Region changed. Select Refresh prices to check prices.");
+    }
     await load();
-    await refreshPrices();
   } catch (error) { notice(error.message, true); }
 });
 
@@ -219,15 +259,12 @@ $("#results").addEventListener("click", async (event) => {
     let warning = "";
     if (linkGame) {
       await post(`/api/games/${linkGame.id}/offers`, item);
-      await refreshOffer(linkGame.id, item.store);
     } else {
       const created = await post("/api/games", item);
-      await refreshOffer(created.id, item.store);
       const matches = results.filter((candidate) => candidate.store !== item.store && normalized(candidate.title) === normalized(item.title));
       if (matches.length === 1) {
         try {
           await post(`/api/games/${created.id}/offers`, matches[0]);
-          await refreshOffer(created.id, matches[0].store);
         }
         catch (error) { warning = `Game added, but the matching listing could not be linked: ${error.message}`; }
       }
@@ -242,6 +279,8 @@ $("#results").addEventListener("click", async (event) => {
 });
 
 $("#games").addEventListener("click", async (event) => {
+  const refresh = event.target.closest("[data-refresh-offer]");
+  if (refresh) return refreshOffer(Number(refresh.dataset.refreshOffer), refresh.dataset.store);
   const remove = event.target.closest("[data-remove]");
   const link = event.target.closest("[data-link]");
   const unlink = event.target.closest("[data-unlink]");
@@ -251,9 +290,21 @@ $("#games").addEventListener("click", async (event) => {
   if (remove && !confirm(`Remove “${game.title}” from your wishlist?`)) return;
   try {
     await api(remove ? `/api/games/${game.id}` : `/api/games/${game.id}/offers/${unlink.dataset.store}`, { method: "DELETE" });
+    if (refreshing) {
+      ++refreshVersion;
+      refreshing = false;
+      $("#refresh").disabled = false;
+      notice("Wishlist changed. Select Refresh prices to check prices.");
+    }
+    if (unlink) {
+      delete prices[`${game.id}:${unlink.dataset.store}`];
+      refreshingOffers.delete(`${game.id}:${unlink.dataset.store}`);
+    } else for (const offer of game.offers) {
+      delete prices[`${game.id}:${offer.store}`];
+      refreshingOffers.delete(`${game.id}:${offer.store}`);
+    }
     await load();
-    if (unlink) delete prices[`${game.id}:${unlink.dataset.store}`];
   } catch (error) { notice(error.message, true); }
 });
 
-load().then(refreshPrices).catch((error) => notice(error.message, true));
+load().catch((error) => notice(error.message, true));
