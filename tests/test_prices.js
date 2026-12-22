@@ -72,6 +72,40 @@ function sortedIds(list, currentPrices, mode) {
   return Array.from(vm.runInContext("sortedGames(sortList, sortPrices, sortMode).map(game => game.id)", context));
 }
 
+function offerOrder(offers, currentPrices) {
+  context.testOffers = offers;
+  context.testOfferPrices = currentPrices;
+  return Array.from(vm.runInContext(
+    "sortedOffers({ id: 1, offers: testOffers }, testOfferPrices).map(offer => offer.store)", context
+  ));
+}
+
+test("sorts listings by final price, with free first and unknown prices last", () => {
+  const offers = ["steam", "gog", "epic", "other", "missing"].map((store) => ({ store }));
+  const currentPrices = {
+    "1:steam": { status: "priced", currency: "USD", final: 1200 },
+    "1:gog": { status: "priced", currency: "USD", final: 299 },
+    "1:epic": { status: "free" },
+    "1:other": { status: "unavailable" },
+  };
+  assert.deepEqual(offerOrder(offers, currentPrices), ["epic", "gog", "steam", "other", "missing"]);
+  assert.deepEqual(offers.map((offer) => offer.store), ["steam", "gog", "epic", "other", "missing"]);
+  currentPrices["1:steam"].final = 299;
+  assert.deepEqual(offerOrder(offers, currentPrices), ["epic", "steam", "gog", "other", "missing"]);
+});
+
+test("keeps priced listings in their original order when currencies differ", () => {
+  const offers = ["steam", "gog", "epic"].map((store) => ({ store }));
+  const currentPrices = {
+    "1:steam": { status: "priced", currency: "USD", final: 1000 },
+    "1:gog": { status: "priced", currency: "EUR", final: 100 },
+    "1:epic": { status: "priced", currency: "USD", final: 50 },
+  };
+  assert.deepEqual(offerOrder(offers, currentPrices), ["steam", "gog", "epic"]);
+  currentPrices["1:gog"] = { status: "error" };
+  assert.deepEqual(offerOrder(offers, currentPrices), ["epic", "steam", "gog"]);
+});
+
 test("date added sorts newest first with an ID tie-breaker without mutating the list", () => {
   const list = [
     { id: 3, created_at: "2026-12-17 10:00:00" },
@@ -125,6 +159,61 @@ test("changing the sort control reorders rendered cards and keeps the selection 
   }
   vm.runInContext("render()", context);
   assert.equal(sort.value, "sales");
+});
+
+test("sort selection survives page reload and tolerates unavailable or invalid storage", async () => {
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+  };
+  async function page(localStorage) {
+    const ui = new Map();
+    const fresh = vm.createContext({
+      localStorage,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      document: {
+        querySelector(selector) {
+          if (!ui.has(selector)) ui.set(selector, {
+            value: selector === "#sort" ? "date" : "",
+            listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
+          });
+          return ui.get(selector);
+        },
+      },
+      fetch: async () => ({ ok: true, json: async () => ({
+        country: "US",
+        games: [
+          { id: 1, title: "Alpha", image: "", offers: [{ store: "steam", url: "" }] },
+          { id: 2, title: "Zulu", image: "", offers: [{ store: "gog", url: "" }] },
+        ],
+        prices: { "1:steam": { status: "priced", currency: "USD", initial: 100, final: 50, discount: 50 } },
+      }) }),
+    });
+    vm.runInContext(fs.readFileSync("static/app.js", "utf8"), fresh);
+    await new Promise((resolve) => setImmediate(resolve));
+    return ui;
+  }
+  let ui = await page(storage);
+  for (const [mode, first] of [["alphabetical", "Alpha"], ["sales", "Alpha"], ["date", "Zulu"]]) {
+    ui.get("#sort").value = mode;
+    ui.get("#sort").listeners.change();
+    ui = await page(storage);
+    assert.equal(ui.get("#sort").value, mode);
+    assert.ok(ui.get("#games").innerHTML.indexOf(`<h3>${first}</h3>`) <
+              ui.get("#games").innerHTML.indexOf(`<h3>${first === "Alpha" ? "Zulu" : "Alpha"}</h3>`));
+  }
+  saved.set("wishlist-sort", "invalid");
+  assert.equal((await page(storage)).get("#sort").value, "date");
+  const blocked = await page({
+    getItem() { throw new Error("blocked"); },
+    setItem() { throw new Error("blocked"); },
+  });
+  blocked.get("#sort").value = "alphabetical";
+  assert.doesNotThrow(() => blocked.get("#sort").listeners.change());
+  assert.ok(blocked.get("#games").innerHTML.indexOf("<h3>Alpha</h3>") <
+            blocked.get("#games").innerHTML.indexOf("<h3>Zulu</h3>"));
 });
 
 test("card sale label shows the largest linked-store discount only while a sale is known", () => {
@@ -252,13 +341,14 @@ test("refreshing one listing preserves other prices and handles failures", async
       { store: "steam", product_id: "10", url: "" }, { store: "gog", product_id: "20", url: "" }
     ] }];
     prices = {
-      "8:steam": { status: "priced", currency: "USD", initial: 1000, final: 1000 },
+      "8:steam": { status: "priced", currency: "USD", initial: 3000, final: 3000 },
       "8:gog": { status: "priced", currency: "USD", initial: 2000, final: 2000 }
     };
     render();
   `, context);
   const cards = elements.get("#games");
   assert.match(cards.innerHTML, /aria-label="Refresh Steam price for Game"/);
+  assert.ok(cards.innerHTML.indexOf('class="store-icon gog"') < cards.innerHTML.indexOf('class="store-icon steam"'));
   const paths = [];
   let release;
   context.fetch = async (path) => {
@@ -280,6 +370,7 @@ test("refreshing one listing preserves other prices and handles failures", async
   await pending;
   assert.match(cards.innerHTML, /\$5\.00/);
   assert.match(cards.innerHTML, /\$20\.00/);
+  assert.ok(cards.innerHTML.indexOf('class="store-icon steam"') < cards.innerHTML.indexOf('class="store-icon gog"'));
   assert.match(cards.innerHTML, /50% off!/);
   context.fetch = async () => { throw new Error("offline"); };
   await click();

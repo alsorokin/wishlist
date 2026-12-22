@@ -71,6 +71,20 @@ function largestDiscount(game, currentPrices) {
   }));
 }
 
+function sortedOffers(game, currentPrices) {
+  const entries = game.offers.map((offer, index) => {
+    const price = currentPrices[`${game.id}:${offer.store}`];
+    const priced = price?.status === "priced" && Number.isFinite(price.final) && price.final >= 0 &&
+      typeof price.currency === "string" && price.currency.length > 0;
+    return { offer, price, index, rank: price?.status === "free" ? 0 : priced ? 1 : 2 };
+  });
+  const currencies = new Set(entries.filter((entry) => entry.rank === 1)
+    .map((entry) => entry.price.currency.toUpperCase()));
+  return entries.sort((a, b) => a.rank - b.rank ||
+    (a.rank === 1 && currencies.size === 1 ? a.price.final - b.price.final : 0) || a.index - b.index)
+    .map((entry) => entry.offer);
+}
+
 function sortedGames(list, currentPrices, mode) {
   const newestFirst = (a, b) => (b.created_at || "").localeCompare(a.created_at || "") || b.id - a.id;
   return [...list].sort((a, b) => {
@@ -89,7 +103,7 @@ function render() {
     const discount = largestDiscount(game, prices);
     const saleLabel = discount > 0 ? `<span class="sale-label">${escapeHtml(discount)}% off!</span>` : "";
     const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
-    const offers = game.offers.map((offer) => {
+    const offers = sortedOffers(game, prices).map((offer) => {
       const key = `${game.id}:${offer.store}`;
       const price = prices[key];
       const pending = refreshing || refreshingOffers.has(key);
@@ -226,7 +240,14 @@ $("#open-search").addEventListener("click", () => openSearch());
 $("#empty-search").addEventListener("click", () => openSearch());
 $("#close-search").addEventListener("click", () => $("#search-dialog").close());
 $("#refresh").addEventListener("click", refreshPrices);
-$("#sort").addEventListener("change", render);
+try {
+  const savedSort = localStorage.getItem("wishlist-sort");
+  if (["date", "sales", "alphabetical"].includes(savedSort)) $("#sort").value = savedSort;
+} catch {}
+$("#sort").addEventListener("change", () => {
+  try { localStorage.setItem("wishlist-sort", $("#sort").value); } catch {}
+  render();
+});
 
 function updateImportStore() {
   const steam = $("#import-store").value === "steam";
