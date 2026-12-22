@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import threading
@@ -12,6 +13,77 @@ import app
 
 
 class StoreTests(unittest.TestCase):
+    @patch("app.search_store")
+    @patch("app.fetch_json")
+    def test_gog_import_uses_matching_catalog_cover_and_falls_back_to_logo(self, fetch, search):
+        fetch.return_value = {"title": "Game", "slug": "game", "images": {
+            "background": "//images-4.gog-statics.com/background.jpg",
+            "logo2x": "//images-4.gog-statics.com/logo.jpg",
+        }}
+        search.return_value = [
+            {"product_id": "other", "image": "https://images.gog-statics.com/wrong.png"},
+            {"product_id": "123", "image": "https://images.gog-statics.com/cover.png"},
+        ]
+        result = app.import_product("gog", "123", "US")
+        self.assertEqual(result["image"], "https://images.gog-statics.com/cover.png")
+        self.assertEqual(result["old_image"], "https://images-4.gog-statics.com/background.jpg")
+        search.side_effect = OSError("offline")
+        self.assertEqual(app.import_product("gog", "123", "US")["image"],
+                         "https://images-4.gog-statics.com/logo.jpg")
+
+    @patch("app.fetch_json")
+    def test_gog_search_removes_colons_but_preserves_apostrophes(self, fetch):
+        fetch.return_value = {"products": []}
+        app.search_store("gog", "Wizard's Game: The Return", "US")
+        self.assertEqual(fetch.call_args.args[1]["query"], "Wizard's Game  The Return")
+
+    @patch("app.build_opener")
+    @patch("app.fetch_json")
+    def test_steam_custom_profile_resolves_to_wishlist_id(self, fetch, opener):
+        opener.return_value.open.return_value = io.BytesIO(
+            b"<profile><steamID64>76561198000000000</steamID64></profile>"
+        )
+        fetch.return_value = {"response": {"items": [{"appid": 42}]}}
+        self.assertEqual(app.steam_wishlist("https://steamcommunity.com/id/example/?tracking=1"), (["42"], False))
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://steamcommunity.com/id/example/?xml=1")
+        self.assertEqual(fetch.call_args.args[1]["steamid"], "76561198000000000")
+
+    @patch("app.build_opener")
+    def test_steam_custom_profile_rejects_bad_or_missing_identity(self, opener):
+        for xml in (b"<response><error>Not found</error></response>", b"not xml",
+                    b"<profile><steamID64>123</steamID64></profile>",
+                    b'<!DOCTYPE profile><profile><steamID64>76561198000000000</steamID64></profile>'):
+            opener.return_value.open.return_value = io.BytesIO(xml)
+            with self.subTest(xml=xml), self.assertRaises(ValueError):
+                app.steam_profile_id("https://steamcommunity.com/id/example/")
+        for source in ("https://steamcommunity.com.evil.example/id/name/",
+                       "https://evil.example@steamcommunity.com/id/name/",
+                       "https://steamcommunity.com/id/../"):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                app.steam_profile_id(source)
+
+    @patch("app.fetch_json")
+    def test_steam_wishlist_validates_id_and_empty_is_ambiguous(self, fetch):
+        fetch.return_value = {"response": {"items": [{"appid": 10}, {"appid": 20}]}}
+        ids, ambiguous = app.steam_wishlist("https://steamcommunity.com/profiles/76561198000000000/")
+        self.assertEqual(ids, ["10", "20"])
+        self.assertFalse(ambiguous)
+        self.assertEqual(fetch.call_args.args[1]["steamid"], "76561198000000000")
+        fetch.return_value = {"response": {}}
+        self.assertEqual(app.steam_wishlist("76561198000000000"), ([], True))
+        with self.assertRaises(ValueError):
+            app.steam_wishlist("https://example.com/profiles/76561198000000000")
+
+    def test_gog_wishlist_parses_pasted_json(self):
+        source = '{"wishlist":{"10":true,"20":true},"checksum":"example"}'
+        self.assertEqual(app.gog_wishlist(source), (["10", "20"], False))
+        for empty in ('{"wishlist":{}}', '{"wishlist":[]}'):
+            self.assertEqual(app.gog_wishlist(empty), ([], False))
+        for invalid in ("not json", "[]", '{"error":"Not logged in"}', '{"wishlist":[10]}'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                app.gog_wishlist(invalid)
+
     @patch("app.fetch_json")
     def test_steam_price_uses_country_and_preserves_discount(self, fetch):
         fetch.return_value = {"10": {"success": True, "data": {"price_overview": {
@@ -64,6 +136,9 @@ class ApiTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self):
+        search_patch = patch("app.search_store", return_value=[])
+        self.search_store = search_patch.start()
+        self.addCleanup(search_patch.stop)
         with app.connect() as db:
             db.execute("DELETE FROM games")
             db.execute("DELETE FROM settings")
@@ -109,6 +184,145 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/settings", {"country": "US"}, headers={
             "Content-Type": "application/json", "Origin": "https://example.com",
         })[0], 403)
+
+    @patch("app.import_product")
+    @patch("app.steam_wishlist")
+    def test_import_adds_links_skips_duplicates_and_reports_failures(self, source, product):
+        existing = {"store": "gog", "product_id": "20", "title": "The Game", "image": "", "slug": "the_game"}
+        self.assertEqual(self.request("/api/games", existing)[0], 201)
+        other = {"store": "steam", "product_id": "40", "title": "Existing", "image": "", "slug": ""}
+        self.assertEqual(self.request("/api/games", other)[0], 201)
+        source.return_value = (["10", "30", "40", "50", "30"], False)
+        def metadata(store, product_id, country):
+            if product_id == "50":
+                raise OSError("offline")
+            return {"store": store, "product_id": product_id,
+                    "title": {"10": "the  game", "30": "New"}[product_id], "image": "", "slug": ""}
+        product.side_effect = metadata
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": source}):
+            status, result = self.request("/api/import", {"store": "steam", "source": "76561198000000000"})
+            self.assertEqual(status, 200)
+            self.assertEqual(result, {"added": 1, "linked": 1, "skipped": 1, "failed": 1,
+                                      "store_linked": 0, "match_failed": 0, "covers_updated": 0,
+                                      "cover_failed": 0, "ambiguous_empty": False})
+            games = self.request("/api/wishlist")[1]["games"]
+            self.assertEqual(len(games), 3)
+            self.assertEqual(len(next(game for game in games if game["title"] == "The Game")["offers"]), 2)
+            status, result = self.request("/api/import", {"store": "steam", "source": "76561198000000000"})
+            self.assertEqual((result["added"], result["linked"], result["skipped"], result["failed"]), (0, 0, 3, 1))
+
+    @patch("app.import_product")
+    def test_import_ambiguous_title_stays_separate(self, product):
+        for store, product_id, slug in [("gog", "1", "same"), ("steam", "2", "")]:
+            self.request("/api/games", {"store": store, "product_id": product_id,
+                                        "title": "Same", "image": "", "slug": slug})
+        product.return_value = {"store": "steam", "product_id": "3", "title": "same", "image": "", "slug": ""}
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": lambda source: (["3"], False)}):
+            status, result = self.request("/api/import", {"store": "steam", "source": "id"})
+        self.assertEqual((status, result["added"], result["linked"]), (200, 1, 0))
+        self.assertEqual(len(self.request("/api/wishlist")[1]["games"]), 3)
+
+    @patch("app.import_product")
+    def test_import_finds_matches_and_reimport_repairs_missing_listings(self, product):
+        source = lambda value: (["10"], False)
+        product.return_value = {"store": "steam", "product_id": "10",
+                                "title": "Wizardry: Proving Grounds", "image": "", "slug": ""}
+        match = {"store": "gog", "product_id": "20", "title": "Wizardry: Proving Grounds",
+                 "image": "", "slug": "wizardry"}
+        self.search_store.side_effect = OSError("offline")
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": source}):
+            status, first = self.request("/api/import", {"store": "steam", "source": "id"})
+            self.assertEqual((status, first["added"], first["match_failed"]), (200, 1, 1))
+            self.search_store.side_effect = None
+            self.search_store.return_value = [match]
+            _, second = self.request("/api/import", {"store": "steam", "source": "id"})
+            self.assertEqual((second["skipped"], second["store_linked"]), (1, 1))
+            self.assertEqual(len(self.request("/api/wishlist")[1]["games"][0]["offers"]), 2)
+            self.search_store.reset_mock()
+            _, third = self.request("/api/import", {"store": "steam", "source": "id"})
+            self.assertEqual(third["store_linked"], 0)
+            self.search_store.assert_not_called()
+
+    @patch("app.import_product")
+    def test_import_links_only_unique_unclaimed_exact_matches(self, product):
+        product.side_effect = lambda store, product_id, country: {
+            "store": store, "product_id": product_id, "title": "Same", "image": "", "slug": ""}
+        match = {"store": "gog", "product_id": "20", "title": "Same", "image": "", "slug": "same"}
+        self.search_store.return_value = [match]
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": lambda source: (["1", "2"], False)}):
+            _, result = self.request("/api/import", {"store": "steam", "source": "id"})
+        self.assertEqual((result["added"], result["store_linked"]), (2, 0))
+        self.assertTrue(all(len(game["offers"]) == 1 for game in self.request("/api/wishlist")[1]["games"]))
+
+    @patch("app.import_product")
+    def test_import_from_gog_searches_steam_without_linking_ambiguous_results(self, product):
+        product.return_value = {"store": "gog", "product_id": "20", "title": "Game",
+                                "image": "", "slug": "game"}
+        self.search_store.return_value = [
+            {"store": "steam", "product_id": "1", "title": "Game", "image": "", "slug": ""},
+            {"store": "steam", "product_id": "2", "title": "GAME", "image": "", "slug": ""},
+        ]
+        with patch.dict(app.WISHLIST_SOURCES, {"gog": lambda source: (["20"], False)}):
+            _, result = self.request("/api/import", {"store": "gog", "source": "id"})
+        self.assertEqual(result["store_linked"], 0)
+        self.search_store.assert_called_once_with("steam", "Game", "US")
+
+    @patch("app.import_product")
+    def test_import_does_not_steal_an_existing_store_listing(self, product):
+        self.request("/api/games", {"store": "gog", "product_id": "20", "title": "Different title",
+                                    "image": "", "slug": "game"})
+        product.return_value = {"store": "steam", "product_id": "1", "title": "Game", "image": "", "slug": ""}
+        self.search_store.return_value = [{"store": "gog", "product_id": "20", "title": "Game",
+                                           "image": "", "slug": "game"}]
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": lambda source: (["1"], False)}):
+            _, result = self.request("/api/import", {"store": "steam", "source": "id"})
+        self.assertEqual((result["added"], result["store_linked"]), (1, 0))
+        self.assertEqual(len(self.request("/api/wishlist")[1]["games"]), 2)
+
+    def test_import_rejects_bad_requests_and_reports_store_errors(self):
+        self.assertEqual(self.request("/api/import", {"store": "other", "source": "x"})[0], 400)
+        self.assertEqual(self.request("/api/import", {"store": [], "source": "x"})[0], 400)
+        with patch.dict(app.WISHLIST_SOURCES, {"steam": lambda source: (_ for _ in ()).throw(OSError("offline"))}):
+            self.assertEqual(self.request("/api/import", {"store": "steam", "source": "id"})[0], 502)
+
+    @patch("app.fetch_json")
+    def test_import_gog_wishlist_with_product_metadata(self, fetch):
+        fetch.return_value = {"id": 123, "title": "GOG Game", "slug": "gog_game",
+                              "images": {"background": "//images.gog.com/background.jpg",
+                                         "logo2x": "//images.gog.com/cover.jpg"}}
+        status, result = self.request("/api/import", {
+            "store": "gog", "source": '{"wishlist":{"123":true},"checksum":"example"}',
+        })
+        self.assertEqual((status, result["added"], result["failed"]), (200, 1, 0))
+        game = self.request("/api/wishlist")[1]["games"][0]
+        self.assertEqual(game["image"], "https://images.gog.com/cover.jpg")
+        self.assertEqual(game["offers"][0]["url"], "https://www.gog.com/en/game/gog_game")
+
+    @patch("app.import_product")
+    def test_reimport_replaces_only_the_old_gog_background(self, product):
+        for product_id, image in [("1", "https://images-4.gog-statics.com/background.jpg"),
+                                  ("2", "https://images-4.gog-statics.com/custom.jpg")]:
+            self.request("/api/games", {"store": "gog", "product_id": product_id, "title": "Game " + product_id,
+                                        "image": image, "slug": "game" + product_id})
+        product.side_effect = lambda store, product_id, country: {
+            "store": store, "product_id": product_id, "title": "Game " + product_id, "slug": "game" + product_id,
+            "old_image": "https://images-4.gog-statics.com/background.jpg",
+            "image": "https://images.gog-statics.com/cover" + product_id + ".png",
+        }
+        source = '{"wishlist":{"1":true,"2":true}}'
+        _, result = self.request("/api/import", {"store": "gog", "source": source})
+        self.assertEqual((result["skipped"], result["covers_updated"], result["cover_failed"]), (2, 1, 0))
+        games = {game["title"]: game for game in self.request("/api/wishlist")[1]["games"]}
+        self.assertEqual(games["Game 1"]["image"], "https://images.gog-statics.com/cover1.png")
+        self.assertEqual(games["Game 2"]["image"], "https://images-4.gog-statics.com/custom.jpg")
+
+    def test_import_gog_reports_invalid_json_and_accepts_long_wishlist_data(self):
+        status, result = self.request("/api/import", {"store": "gog", "source": '{"error":"not logged in"}'})
+        self.assertEqual(status, 400)
+        self.assertIn("signed in", result["error"])
+        status, result = self.request("/api/import", {"store": "gog", "source": '{"wishlist":{}}' + " " * 20000})
+        self.assertEqual((status, result["added"], result["failed"]), (200, 0, 0))
+        self.assertEqual(self.request("/api/import", {"store": "gog", "source": " " * (512 * 1024 + 1)})[0], 400)
 
     @patch("app.search_store")
     def test_search_retains_results_when_one_store_fails(self, search):

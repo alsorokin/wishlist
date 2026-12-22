@@ -21,6 +21,7 @@
         <h1>All your games.<br><em>One little list.</em></h1>
         <p>Keep track of the games you want, and see what they cost across your favorite stores.</p>
         <button class="primary" id="open-search">＋ &nbsp; Add a game</button>
+        <button class="secondary" id="open-import">↓ &nbsp; Import wishlist</button>
       </div>
       <div class="intro-art" aria-hidden="true"><span>✦</span><strong>WISHLIST<br>MODE<br>ON<span>.</span></strong><small>GOOD GAMES AHEAD ↗</small></div>
     </section>
@@ -59,6 +60,27 @@
     <form id="search-form"><input id="search-input" placeholder="Search for a game..." minlength="2" maxlength="100" required autocomplete="off" aria-label="Game title"><button class="primary">Search</button></form>
     <div id="search-status" role="status" aria-live="polite"></div>
     <div id="results"></div>
+  </dialog>
+
+  <dialog id="import-dialog">
+    <div class="dialog-heading"><div><div class="eyebrow muted">BRING YOUR GAMES ALONG</div><h2>Import wishlist</h2></div><button id="close-import" class="icon-button" aria-label="Close">×</button></div>
+    <p>Existing listings are skipped. Unique exact title matches in other stores are linked automatically, including on re-import; check that editions match.</p>
+    <form id="import-form">
+      <label for="import-store">Store</label>
+      <select id="import-store"><option value="steam">Steam</option><option value="gog">GOG</option></select>
+      <div id="import-steam">
+        <p>Your Steam wishlist must be public. Enter your SteamID64 or Steam Community profile URL.</p>
+        <label for="steam-source">SteamID64 or profile URL</label>
+        <input id="steam-source" autocomplete="off" placeholder="7656119…" maxlength="200">
+      </div>
+      <div id="import-gog" hidden>
+        <p>Sign in to GOG in this browser, then <a href="https://embed.gog.com/user/wishlist.json" target="_blank" rel="noopener noreferrer">open your wishlist data</a>. Copy the entire page and paste it below. If you see an error, check that you are signed in to GOG.</p>
+        <label for="gog-source">GOG wishlist JSON</label>
+        <textarea id="gog-source" rows="6" autocomplete="off" placeholder='{"wishlist": {...}, "checksum": "..."}' maxlength="524288"></textarea>
+      </div>
+      <button class="primary" id="import-submit">Import wishlist</button>
+    </form>
+    <div id="import-status" role="status" aria-live="polite"></div>
   </dialog>
 </body>
 </html>

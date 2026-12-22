@@ -127,6 +127,52 @@ $("#close-search").addEventListener("click", () => $("#search-dialog").close());
 $("#refresh").addEventListener("click", refreshPrices);
 $("#sort").addEventListener("change", render);
 
+function updateImportStore() {
+  const steam = $("#import-store").value === "steam";
+  $("#import-steam").hidden = !steam;
+  $("#import-gog").hidden = steam;
+  $("#import-status").textContent = "";
+}
+
+$("#open-import").addEventListener("click", () => {
+  updateImportStore();
+  $("#import-dialog").showModal();
+});
+$("#close-import").addEventListener("click", () => {
+  $("#gog-source").value = "";
+  $("#import-dialog").close();
+});
+$("#import-dialog").addEventListener("close", () => { $("#gog-source").value = ""; });
+$("#import-store").addEventListener("change", updateImportStore);
+$("#import-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const store = $("#import-store").value;
+  const source = $(store === "steam" ? "#steam-source" : "#gog-source").value.trim();
+  if (!source) {
+    $("#import-status").textContent = "Enter your wishlist details first.";
+    return;
+  }
+  $("#import-submit").disabled = true;
+  $("#import-status").textContent = "Importing wishlist… This may take a while.";
+  try {
+    const result = await post("/api/import", { store, source });
+    $("#gog-source").value = "";
+    const summary = `Added ${result.added}, linked ${result.linked} existing games, found ${result.store_linked} matching store listings, already present ${result.skipped}, unavailable ${result.failed}.` +
+      (result.covers_updated ? ` Updated ${result.covers_updated} GOG covers.` : "") +
+      (result.cover_failed ? ` ${result.cover_failed} GOG covers could not be checked; re-import to retry.` : "") +
+      (result.match_failed ? ` ${result.match_failed} store searches failed; re-import to retry.` : "") +
+      (result.ambiguous_empty ? " Steam returned no items: the wishlist may be empty or private." : "");
+    $("#import-status").textContent = summary;
+    await load();
+    await refreshPrices();
+    notice(summary, result.failed > 0 || result.cover_failed > 0 || result.match_failed > 0 || result.ambiguous_empty);
+  } catch (error) {
+    $("#import-status").textContent = error.message;
+  } finally {
+    $("#import-submit").disabled = false;
+  }
+});
+
 $("#country-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {

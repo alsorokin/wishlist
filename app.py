@@ -6,10 +6,13 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("WISHLIST_DB", ROOT / "wishlist.db"))
@@ -68,6 +71,225 @@ def fetch_json(url, params):
         return json.load(response)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def steam_profile_id(source):
+    if re.fullmatch(r"[0-9]{17}", source):
+        return source
+    profile = urlparse(source)
+    if profile.scheme not in ("http", "https") or profile.netloc.lower() != "steamcommunity.com":
+        raise ValueError("Enter a SteamID64 or a Steam Community profile URL.")
+    numeric = re.fullmatch(r"/profiles/([0-9]{17})/?", profile.path)
+    if numeric:
+        return numeric.group(1)
+    vanity = re.fullmatch(r"/id/([A-Za-z0-9_-]{1,128})/?", profile.path)
+    if not vanity:
+        raise ValueError("Enter a SteamID64 or a Steam Community profile URL.")
+    url = f"https://steamcommunity.com/id/{vanity.group(1)}/?xml=1"
+    request = Request(url, headers={"User-Agent": "LocalGameWishlist/1.0", "Accept": "application/xml"})
+    with build_opener(NoRedirect()).open(request, timeout=8) as response:
+        xml = response.read(1024 * 1024 + 1)
+    if len(xml) > 1024 * 1024 or b"<!DOCTYPE" in xml.upper():
+        raise ValueError("Steam returned an invalid profile response.")
+    try:
+        profile_id = ET.fromstring(xml).findtext("steamID64")
+    except ET.ParseError:
+        raise ValueError("Steam returned an invalid profile response.") from None
+    if not profile_id or not re.fullmatch(r"[0-9]{17}", profile_id):
+        raise ValueError("Steam profile not found or unavailable.")
+    return profile_id
+
+
+def steam_wishlist(source):
+    steam_id = steam_profile_id(source.strip())
+    data = fetch_json("https://api.steampowered.com/IWishlistService/GetWishlist/v1/", {
+        "steamid": steam_id,
+    })
+    response = data.get("response")
+    if not isinstance(response, dict) or not isinstance(response.get("items", []), list):
+        raise ValueError("Steam returned an invalid wishlist response.")
+    return [str(item["appid"]) for item in response.get("items", [])], not response.get("items")
+
+
+def gog_wishlist(source):
+    try:
+        data = json.loads(source)
+    except (ValueError, RecursionError):
+        raise ValueError("Paste the complete JSON from the GOG wishlist page.") from None
+    if not isinstance(data, dict):
+        raise ValueError("Paste the complete JSON from the GOG wishlist page.")
+    wishlist = data.get("wishlist")
+    if wishlist == []:
+        return [], False
+    if not isinstance(wishlist, dict):
+        raise ValueError("GOG wishlist data is missing. Make sure you are signed in to GOG.")
+    return list(wishlist), False
+
+
+WISHLIST_SOURCES = {"steam": steam_wishlist, "gog": gog_wishlist}
+
+
+def import_product(store, product_id, country):
+    if store == "steam":
+        data = fetch_json("https://store.steampowered.com/api/appdetails", {
+            "appids": product_id, "cc": country, "l": "english",
+        }).get(product_id, {})
+        if not data.get("success"):
+            raise ValueError("Product unavailable.")
+        product = data["data"]
+        return {"store": store, "product_id": product_id, "title": product["name"],
+                "image": product.get("header_image") or "", "slug": ""}
+    if store == "gog":
+        product = fetch_json(f"https://api.gog.com/products/{product_id}", {})
+        images = product.get("images") or {}
+        def image_url(value):
+            return "https:" + value if value.startswith("//") else value
+        image = image_url(images.get("logo2x") or images.get("logo") or "")
+        try:
+            results = search_store("gog", product["title"], country)
+            cover = next((item["image"] for item in results if item["product_id"] == product_id and item["image"]), "")
+            if cover:
+                image = cover
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return {"store": store, "product_id": product_id, "title": product["title"],
+                "image": image, "slug": product["slug"],
+                "old_image": image_url(images.get("background") or "")}
+    raise ValueError("Unknown store.")
+
+
+def normalized_title(title):
+    return " ".join(unicodedata.normalize("NFKC", title).lower().split())
+
+
+def import_wishlist(db, store, source):
+    if not isinstance(store, str) or store not in WISHLIST_SOURCES or not isinstance(source, str):
+        raise ValueError("Invalid import request.")
+    if len(source) > (512 * 1024 if store == "gog" else 4096):
+        raise ValueError("Invalid import request.")
+    ids, ambiguous_empty = WISHLIST_SOURCES[store](source)
+    if len(ids) > 10000 or any(not re.fullmatch(r"[0-9]{1,20}", item) for item in ids):
+        raise ValueError("The store returned an invalid wishlist.")
+    ids = list(dict.fromkeys(ids))
+    existing = {row["product_id"]: dict(row) for row in db.execute(
+        "SELECT o.product_id, g.id, g.title, g.image FROM offers o JOIN games g ON g.id = o.game_id WHERE o.store = ?",
+        (store,)
+    )}
+    pending = [item for item in ids if item not in existing]
+    repair_ids = [item for item in ids if item in existing and store == "gog"
+                  and re.fullmatch(r"https://images(?:-[0-9]+)?\.(?:gog-statics\.com|gog\.com)/.+",
+                                   existing[item]["image"])]
+    products, repairs, failed, cover_failed = [], [], 0, 0
+    country = get_country(db)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(import_product, store, item, country) for item in pending + repair_ids]
+        for item, future in zip(pending + repair_ids, futures):
+            try:
+                product = future.result()
+                if valid_offer(product)[:2] != (store, item):
+                    raise ValueError("Invalid product.")
+                title, image = product.get("title"), product.get("image")
+                if not isinstance(title, str) or not 1 <= len(title.strip()) <= 300:
+                    raise ValueError("Invalid title.")
+                if not isinstance(image, str) or len(image) > 2000:
+                    raise ValueError("Invalid image.")
+                if item in existing:
+                    repairs.append(product)
+                else:
+                    products.append(product)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if item in existing:
+                    cover_failed += 1
+                else:
+                    failed += 1
+    searches = []
+    candidates = [(item, existing[item]["title"], existing[item]["id"]) for item in ids if item in existing]
+    candidates.extend((product["product_id"], product["title"], None) for product in products)
+    for product_id, title, game_id in candidates:
+        for other_store in STORES:
+            if other_store == store:
+                continue
+            if game_id is not None and db.execute(
+                "SELECT 1 FROM offers WHERE game_id = ? AND store = ?", (game_id, other_store)
+            ).fetchone():
+                continue
+            searches.append((product_id, title, other_store))
+    store_matches, match_failed = [], 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(search_store, other_store, title, country)
+                   for _, title, other_store in searches]
+        for (product_id, title, other_store), future in zip(searches, futures):
+            try:
+                exact = [item for item in future.result()
+                         if normalized_title(item["title"]) == normalized_title(title)]
+                if len(exact) == 1 and valid_offer(exact[0])[0] == other_store:
+                    store_matches.append((product_id, exact[0]))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                match_failed += 1
+    added = linked = skipped = 0
+    # Serialize the duplicate check and writes against other imports and manual additions.
+    db.execute("BEGIN IMMEDIATE")
+    titles = {}
+    for row in db.execute("SELECT id, title FROM games"):
+        titles.setdefault(normalized_title(row["title"]), []).append(row["id"])
+    for product in products:
+        existing_offer = db.execute("SELECT game_id FROM offers WHERE store = ? AND product_id = ?",
+                                    (store, product["product_id"])).fetchone()
+        if existing_offer:
+            skipped += 1
+            continue
+        title = product["title"].strip()
+        key = normalized_title(title)
+        matches = titles.get(key, [])
+        if len(matches) == 1 and not db.execute(
+            "SELECT 1 FROM offers WHERE game_id = ? AND store = ?", (matches[0], store)
+        ).fetchone():
+            game_id = matches[0]
+            linked += 1
+        else:
+            game_id = db.execute("INSERT INTO games (title, image) VALUES (?, ?)",
+                                 (title, product["image"])).lastrowid
+            titles.setdefault(key, []).append(game_id)
+            added += 1
+        db.execute("INSERT INTO offers VALUES (?, ?, ?, ?)",
+                   (game_id, store, product["product_id"], product["slug"]))
+    covers_updated = 0
+    for product in repairs:
+        old_image = product.get("old_image")
+        if not old_image or not product["image"] or old_image == product["image"]:
+            continue
+        cursor = db.execute(
+            "UPDATE games SET image = ? WHERE image = ? AND id = "
+            "(SELECT game_id FROM offers WHERE store = ? AND product_id = ?)",
+            (product["image"], old_image, store, product["product_id"]),
+        )
+        covers_updated += cursor.rowcount
+    store_linked = 0
+    claims = Counter((offer["store"], offer["product_id"]) for _, offer in store_matches)
+    for product_id, offer in store_matches:
+        if claims[(offer["store"], offer["product_id"])] != 1:
+            continue
+        row = db.execute("SELECT game_id FROM offers WHERE store = ? AND product_id = ?",
+                         (store, product_id)).fetchone()
+        if not row:
+            continue
+        game_id = row["game_id"]
+        if db.execute("SELECT 1 FROM offers WHERE (game_id = ? AND store = ?) OR (store = ? AND product_id = ?)",
+                      (game_id, offer["store"], offer["store"], offer["product_id"])).fetchone():
+            continue
+        db.execute("INSERT INTO offers VALUES (?, ?, ?, ?)",
+                   (game_id, offer["store"], offer["product_id"], offer["slug"]))
+        store_linked += 1
+    db.commit()
+    return {"added": added, "linked": linked, "skipped": len(ids) - len(pending) + skipped,
+            "failed": failed, "store_linked": store_linked, "match_failed": match_failed,
+            "covers_updated": covers_updated, "cover_failed": cover_failed,
+            "ambiguous_empty": ambiguous_empty}
+
+
 def search_store(store, term, country):
     if store == "steam":
         data = fetch_json("https://store.steampowered.com/api/storesearch/", {
@@ -79,7 +301,7 @@ def search_store(store, term, country):
         } for item in data.get("items", []) if item.get("type") == "app"][:12]
     if store == "gog":
         data = fetch_json("https://catalog.gog.com/v1/catalog", {
-            "query": term, "countryCode": country, "locale": "en-US",
+            "query": term.replace(":", " "), "countryCode": country, "locale": "en-US",
         })
         return [{
             "store": store, "product_id": str(item["id"]), "title": item["title"],
@@ -167,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
             raise ValueError("Expected JSON.")
         length = int(self.headers.get("Content-Length", "0"))
-        if length < 1 or length > 16384:
+        max_length = 1024 * 1024 if self.path == "/api/import" else 16384
+        if length < 1 or length > max_length:
             raise ValueError("Invalid request size.")
         data = json.loads(self.rfile.read(length))
         if not isinstance(data, dict):
@@ -237,6 +460,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = self.body_json()
             with connect() as db:
+                if self.path == "/api/import":
+                    try:
+                        result = import_wishlist(db, data.get("store"), data.get("source"))
+                    except ValueError as exc:
+                        return self.send_json(400, {"error": str(exc)})
+                    except (OSError, KeyError, TypeError, AttributeError):
+                        return self.send_json(502, {"error": "Could not import the wishlist. Check your access and try again."})
+                    return self.send_json(200, result)
                 if self.path == "/api/settings":
                     country = country_code(data.get("country"))
                     db.execute("INSERT OR REPLACE INTO settings VALUES ('country', ?)", (country,))

@@ -16,12 +16,14 @@ Open <http://localhost:8000>. Stop the server with Ctrl+C. Your wishlist and cou
 
 - Enter a two-letter country code such as `US` or `DE` and select **Save**. Steam and GOG determine the currency and availability; the country code is not a currency conversion.
 - Search for a game and select **Add**. When the search returns one exact title match on the other store, it is linked automatically. Otherwise use **Link listing** to select the corresponding edition manually. You can unlink an incorrect match.
+- Select **Import wishlist** to import Steam or GOG. Steam requires a public wishlist and a 17-digit SteamID64 or Steam Community profile URL (numeric or custom); an empty response can also mean the wishlist is private. For GOG, sign in in your browser, open <https://embed.gog.com/user/wishlist.json>, and copy the entire response into the import dialog. If the page returns an error, check that you are signed in to GOG. The pasted response is not saved; imported games and listings are stored in the local database.
+- Import skips listings already present, links a unique exact title match to an existing game, and searches the other stores for unique exact title matches. Re-import to find missing store listings, update older GOG background images to covers, or retry failed searches. Check linked editions; ambiguous matches remain separate. Unavailable listings are counted rather than silently discarded. Imports never remove games.
 - Prices are fetched from the stores when the page loads, after changes, and when you select **Refresh prices**. A missing price or failed request is shown explicitly rather than treated as a sale. Follow the store link to confirm the final price and availability.
 - Sort by **Date added** (newest first), **Largest sales first** (highest discount percentage across linked stores), or **Alphabetical** (A–Z). Equal discounts use newest-first order; games without a known sale follow discounted games.
 
 The app uses public, undocumented store endpoints; they can change, rate-limit requests, or return different availability based on region. Steam and GOG may use different currencies. Prices are formatted consistently without converting currencies or claiming one store is cheaper. Country codes are checked for format, not whether a store supports that region.
 
-Notifications and wishlist import are intentionally not included.
+Notifications are not included.
 
 ## Tests
 

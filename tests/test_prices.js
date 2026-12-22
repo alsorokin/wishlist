@@ -131,3 +131,27 @@ test("card sale label shows the largest linked-store discount only while a sale 
     assert.doesNotMatch(cards.innerHTML, /sale-label|% off!/);
   }
 });
+
+test("import submits the selected store and reports the result", async () => {
+  const calls = [];
+  context.fetch = async (path, options = {}) => {
+    calls.push({ path, options });
+    const data = path === "/api/import"
+      ? { added: 2, linked: 1, store_linked: 4, match_failed: 1, skipped: 3, failed: 1, ambiguous_empty: false }
+      : path === "/api/wishlist" ? { games: [], country: "US" } : { prices: {}, country: "US" };
+    return { ok: true, json: async () => data };
+  };
+  elements.get("#import-store").value = "gog";
+  elements.get("#import-store").listeners.change();
+  assert.equal(elements.get("#import-steam").hidden, true);
+  assert.equal(elements.get("#import-gog").hidden, false);
+  context.document.querySelector("#gog-source").value = '{"wishlist":{"123":true},"checksum":"example"}';
+  await elements.get("#import-form").listeners.submit({ preventDefault() {} });
+  const request = calls.find((call) => call.path === "/api/import");
+  assert.equal(JSON.parse(request.options.body).store, "gog");
+  assert.equal(JSON.parse(request.options.body).source, '{"wishlist":{"123":true},"checksum":"example"}');
+  assert.equal(elements.get("#gog-source").value, "");
+  assert.match(elements.get("#import-status").textContent, /Added 2, linked 1 existing games, found 4 matching store listings, already present 3, unavailable 1/);
+  assert.match(elements.get("#import-status").textContent, /1 store searches failed/);
+  assert.equal(elements.get("#import-submit").disabled, false);
+});
