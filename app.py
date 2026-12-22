@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("WISHLIST_DB", ROOT / "wishlist.db"))
 PORT = int(os.environ.get("PORT", "8000"))
-STORES = ("steam", "gog")
+STORES = ("steam", "gog", "epic")
 
 
 def connect():
@@ -67,6 +67,18 @@ def fetch_json(url, params):
         "User-Agent": "LocalGameWishlist/1.0",
         "Accept": "application/json",
     })
+    with urlopen(request, timeout=8) as response:
+        return json.load(response)
+
+
+def fetch_graphql(query, variables):
+    request = Request("https://store.epicgames.com/graphql",
+                      data=json.dumps({"query": query, "variables": variables}).encode(),
+                      headers={
+                          "User-Agent": "LocalGameWishlist/1.0",
+                          "Accept": "application/json",
+                          "Content-Type": "application/json",
+                      }, method="POST")
     with urlopen(request, timeout=8) as response:
         return json.load(response)
 
@@ -158,6 +170,12 @@ def import_product(store, product_id, country):
         return {"store": store, "product_id": product_id, "title": product["title"],
                 "image": image, "slug": product["slug"],
                 "old_image": image_url(images.get("background") or "")}
+    if store == "epic":
+        results = search_store("epic", product_id, country)
+        product = next((item for item in results if item["product_id"] == product_id), None)
+        if not product:
+            raise ValueError("Product unavailable.")
+        return product
     raise ValueError("Unknown store.")
 
 
@@ -307,6 +325,34 @@ def search_store(store, term, country):
             "store": store, "product_id": str(item["id"]), "title": item["title"],
             "image": item.get("coverHorizontal") or "", "slug": item.get("slug") or "",
         } for item in data.get("products", []) if item.get("productType") == "game"][:12]
+    if store == "epic":
+        data = fetch_graphql(
+            """query Search($keywords:String,$count:Int,$country:String!,$locale:String){Catalog{searchStore(keywords:$keywords,count:$count,country:$country,locale:$locale){elements{id title keyImages{type url} offerMappings{pageSlug pageType} catalogNs{mappings{pageSlug pageType}} productSlug urlSlug}}}}""",
+            {"keywords": term, "count": 12, "country": country, "locale": "en-US"},
+        )
+        elements = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
+        results = []
+        for item in elements:
+            if not isinstance(item, dict) or not item.get("id") or not item.get("title"):
+                continue
+            images = item.get("keyImages") or []
+            image = next((image["url"] for image in images
+                          if isinstance(image, dict) and image.get("type") in ("OfferImageTall", "Thumbnail")
+                          and image.get("url", "").startswith("https://")), "")
+            if not image:
+                image = next((image["url"] for image in images
+                              if isinstance(image, dict) and image.get("url", "").startswith("https://")), "")
+            slug = item.get("productSlug") or item.get("urlSlug") or ""
+            mappings = item.get("offerMappings") or []
+            if mappings:
+                slug = mappings[0].get("pageSlug") or slug
+            if not slug:
+                catalog_mappings = (item.get("catalogNs") or {}).get("mappings") or []
+                slug = next((mapping.get("pageSlug") for mapping in catalog_mappings
+                             if mapping.get("pageType") == "productHome"), "")
+            results.append({"store": "epic", "product_id": str(item["id"]), "title": item["title"],
+                            "image": image, "slug": slug})
+        return results
     raise ValueError("Unknown store.")
 
 
@@ -331,36 +377,79 @@ def get_price(offer, country):
             "final_formatted": price.get("final_formatted", ""),
             "discount": price.get("discount_percent", 0),
         }
-    data = fetch_json(f"https://api.gog.com/products/{product_id}/prices", {
-        "countryCode": country,
-    })
-    prices = data.get("_embedded", {}).get("prices", [])
-    if not prices:
-        return {"status": "unavailable"}
-    price = prices[0]
-    initial = int(price["basePrice"].split()[0])
-    final = int(price["finalPrice"].split()[0])
-    return {
-        "status": "priced", "currency": price["currency"]["code"],
-        "initial": initial, "final": final,
-        "discount": round((initial - final) * 100 / initial) if initial else 0,
-    }
+    if store == "gog":
+        data = fetch_json(f"https://api.gog.com/products/{product_id}/prices", {
+            "countryCode": country,
+        })
+        prices = data.get("_embedded", {}).get("prices", [])
+        if not prices:
+            return {"status": "unavailable"}
+        price = prices[0]
+        initial = int(price["basePrice"].split()[0])
+        final = int(price["finalPrice"].split()[0])
+        return {
+            "status": "priced", "currency": price["currency"]["code"],
+            "initial": initial, "final": final,
+            "discount": round((initial - final) * 100 / initial) if initial else 0,
+        }
+    if store == "epic":
+        data = fetch_graphql(
+            """query Price($keywords:String,$count:Int,$country:String!,$locale:String){Catalog{searchStore(keywords:$keywords,count:$count,country:$country,locale:$locale){elements{id price(country:$country){totalPrice{discountPrice originalPrice currencyCode currencyInfo{decimals}}}}}}}""",
+            {"keywords": offer.get("title") or offer.get("slug") or product_id,
+             "count": 12, "country": country, "locale": "en-US"},
+        )
+        elements = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
+        element = next((item for item in elements if item.get("id") == product_id), None)
+        if not element:
+            return {"status": "unavailable"}
+        price = (element.get("price") or {}).get("totalPrice")
+        if not price:
+            return {"status": "unavailable"}
+        decimals = (price.get("currencyInfo") or {}).get("decimals", 2)
+        try:
+            factor = 10 ** int(decimals)
+        except (TypeError, ValueError):
+            factor = 100
+        initial = int(price["originalPrice"]) * 100 // factor
+        final = int(price["discountPrice"]) * 100 // factor
+        currency = price["currencyCode"]
+        if initial == 0 or final == 0:
+            if final == 0:
+                return {"status": "free"}
+        discount = round((initial - final) * 100 / initial) if initial else 0
+        return {"status": "priced", "currency": currency,
+                "initial": initial, "final": final, "discount": discount}
+    return {"status": "unavailable"}
 
 
 def store_url(offer):
     if offer["store"] == "steam":
         return f"https://store.steampowered.com/app/{offer['product_id']}/"
-    return f"https://www.gog.com/en/game/{offer['slug']}"
+    if offer["store"] == "gog":
+        return f"https://www.gog.com/en/game/{offer['slug']}"
+    return f"https://store.epicgames.com/en-US/p/{offer['slug']}"
 
 
 def valid_offer(data):
     store = data.get("store")
     product_id = str(data.get("product_id", ""))
     slug = data.get("slug", "")
-    if store not in STORES or not re.fullmatch(r"[0-9]{1,20}", product_id):
+    if store not in STORES:
         raise ValueError("Invalid store or product ID.")
-    if not isinstance(slug, str) or (store == "gog" and not re.fullmatch(r"[a-z0-9_-]{1,200}", slug)):
-        raise ValueError("Invalid GOG product link.")
+    if store == "epic":
+        if not re.fullmatch(r"[0-9a-f]{32}", product_id):
+            raise ValueError("Invalid Epic Games product ID.")
+        if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,199}", slug):
+            raise ValueError("Invalid Epic Games product link.")
+    elif store == "gog":
+        if not re.fullmatch(r"[0-9]{1,20}", product_id):
+            raise ValueError("Invalid store or product ID.")
+        if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9_-]{1,200}", slug):
+            raise ValueError("Invalid GOG product link.")
+    elif not re.fullmatch(r"[0-9]{1,20}", product_id):
+        raise ValueError("Invalid store or product ID.")
+    if not isinstance(slug, str):
+        raise ValueError("Invalid product link.")
     return store, product_id, slug
 
 
@@ -412,6 +501,29 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 if parsed.path == "/api/wishlist":
                     return self.send_json(200, {"country": get_country(db), "games": list_games(db)})
+                offer_match = re.fullmatch(r"/api/prices/([0-9]+)/(steam|gog|epic)", parsed.path)
+                if offer_match:
+                    game_id = int(offer_match.group(1))
+                    store = offer_match.group(2)
+                    row = db.execute(
+                        "SELECT o.store, o.product_id, o.slug, g.title "
+                        "FROM offers o JOIN games g ON g.id = o.game_id "
+                        "WHERE o.game_id = ? AND o.store = ?",
+                        (game_id, store),
+                    ).fetchone()
+                    if not row:
+                        return self.send_json(404, {"error": "Offer not found."})
+                    country = get_country(db)
+                    offer = dict(row)
+                    try:
+                        price = get_price(offer, country)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        price = {"status": "error"}
+                    return self.send_json(200, {
+                        "country": country,
+                        "key": f"{game_id}:{store}",
+                        "price": price,
+                    })
                 if parsed.path == "/api/search":
                     params = parse_qs(parsed.query)
                     term = params.get("q", [""])[0].strip()
@@ -419,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Search for 2 to 100 characters.")
                     country = get_country(db)
                     results, errors = [], []
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                         futures = {pool.submit(search_store, store, term, country): store for store in STORES}
                         for future, store in futures.items():
                             try:
@@ -429,7 +541,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"results": results, "errors": errors})
                 if parsed.path == "/api/prices":
                     country = get_country(db)
-                    offers = [dict(row) for row in db.execute("SELECT * FROM offers")]
+                    offers = [dict(row) for row in db.execute(
+                        "SELECT o.game_id, o.store, o.product_id, o.slug, g.title "
+                        "FROM offers o JOIN games g ON g.id = o.game_id"
+                    )]
                     prices = {}
                     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                         futures = {pool.submit(get_price, offer, country): offer for offer in offers}
@@ -502,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.safe_origin():
             return self.send_json(403, {"error": "Invalid origin."})
-        match = re.fullmatch(r"/api/games/([0-9]+)(?:/offers/(steam|gog))?", self.path)
+        match = re.fullmatch(r"/api/games/([0-9]+)(?:/offers/(steam|gog|epic))?", self.path)
         if not match:
             return self.send_json(404, {"error": "Not found."})
         with connect() as db:

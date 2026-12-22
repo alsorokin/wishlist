@@ -5,7 +5,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -13,6 +13,40 @@ import app
 
 
 class StoreTests(unittest.TestCase):
+    @patch("app.fetch_graphql")
+    def test_epic_search_and_validation(self, graphql):
+        graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [{
+            "id": "9064fdd49de04718abe631788ad5a759",
+            "title": "The Witcher 3",
+            "keyImages": [{"type": "OfferImageTall", "url": "https://cdn.example.com/cover.jpg"}],
+            "productSlug": "the-witcher-3",
+        }]}}}}
+        result = app.search_store("epic", "witcher", "US")
+        self.assertEqual(result, [{"store": "epic", "product_id": "9064fdd49de04718abe631788ad5a759",
+                                   "title": "The Witcher 3", "image": "https://cdn.example.com/cover.jpg",
+                                   "slug": "the-witcher-3"}])
+        self.assertEqual(graphql.call_args.args[1]["country"], "US")
+        self.assertEqual(app.valid_offer(result[0])[0], "epic")
+
+    @patch("app.fetch_graphql")
+    def test_epic_price_handles_currency_and_free_games(self, graphql):
+        graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [{
+            "id": "9064fdd49de04718abe631788ad5a759",
+            "price": {"totalPrice": {
+                "discountPrice": 1999, "originalPrice": 4999,
+                "currencyCode": "USD", "currencyInfo": {"decimals": 2},
+            }},
+        }]}}}}
+        offer = {"store": "epic", "product_id": "9064fdd49de04718abe631788ad5a759",
+                 "slug": "witcher", "title": "The Witcher 3"}
+        result = app.get_price(offer, "US")
+        self.assertEqual((result["currency"], result["initial"], result["final"], result["discount"]),
+                         ("USD", 4999, 1999, 60))
+        self.assertEqual(graphql.call_args.args[1]["keywords"], "The Witcher 3")
+        graphql.return_value["data"]["Catalog"]["searchStore"]["elements"][0]["price"]["totalPrice"]["discountPrice"] = 0
+        graphql.return_value["data"]["Catalog"]["searchStore"]["elements"][0]["price"]["totalPrice"]["originalPrice"] = 4999
+        self.assertEqual(app.get_price(offer, "US")["status"], "free")
+
     @patch("app.search_store")
     @patch("app.fetch_json")
     def test_gog_import_uses_matching_catalog_cover_and_falls_back_to_logo(self, fetch, search):
@@ -232,7 +266,7 @@ class ApiTests(unittest.TestCase):
         self.search_store.side_effect = OSError("offline")
         with patch.dict(app.WISHLIST_SOURCES, {"steam": source}):
             status, first = self.request("/api/import", {"store": "steam", "source": "id"})
-            self.assertEqual((status, first["added"], first["match_failed"]), (200, 1, 1))
+            self.assertEqual((status, first["added"], first["match_failed"]), (200, 1, 2))
             self.search_store.side_effect = None
             self.search_store.return_value = [match]
             _, second = self.request("/api/import", {"store": "steam", "source": "id"})
@@ -241,7 +275,7 @@ class ApiTests(unittest.TestCase):
             self.search_store.reset_mock()
             _, third = self.request("/api/import", {"store": "steam", "source": "id"})
             self.assertEqual(third["store_linked"], 0)
-            self.search_store.assert_not_called()
+            self.search_store.assert_called_once_with("epic", "Wizardry: Proving Grounds", "US")
 
     @patch("app.import_product")
     def test_import_links_only_unique_unclaimed_exact_matches(self, product):
@@ -265,7 +299,10 @@ class ApiTests(unittest.TestCase):
         with patch.dict(app.WISHLIST_SOURCES, {"gog": lambda source: (["20"], False)}):
             _, result = self.request("/api/import", {"store": "gog", "source": "id"})
         self.assertEqual(result["store_linked"], 0)
-        self.search_store.assert_called_once_with("steam", "Game", "US")
+        self.assertEqual(self.search_store.call_args_list, [
+            call("steam", "Game", "US"),
+            call("epic", "Game", "US"),
+        ])
 
     @patch("app.import_product")
     def test_import_does_not_steal_an_existing_store_listing(self, product):
