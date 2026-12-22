@@ -5,6 +5,8 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 const normalized = (title) => title.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 const storeName = (store) => store === "steam" ? "Steam" : store === "gog" ? "GOG" : "Epic Games";
 const refreshIcon = '<svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>';
+const priceHour = 60 * 60 * 1000;
+const priceMaxAge = 24 * priceHour;
 let games = [];
 let prices = {};
 let results = [];
@@ -13,6 +15,7 @@ let refreshVersion = 0;
 let refreshing = false;
 const refreshingOffers = new Map();
 let currentCountry = null;
+let staleTimer = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, options);
@@ -30,12 +33,23 @@ function notice(message, error = false) {
   $("#notice").className = error ? "error" : "";
 }
 
+function staleLabel(checked, now) {
+  return `Stale (${Math.floor((now - checked) / priceHour)}h)`;
+}
+
 function priceMarkup(price, pending = false) {
   if (pending) return '<span class="price-subtle">Checking price…</span>';
   if (!price) return `<span class="price-subtle">${refreshing ? "Checking price…" : "Select Refresh prices"}</span>`;
   if (price.status === "error") return '<span class="price-subtle">Couldn’t load price</span>';
-  if (price.status === "unavailable") return '<span class="price-subtle">Price unavailable</span>';
-  if (price.status === "free") return '<span class="price">Free</span>';
+  const checked = price.checked_at ? new Date(price.checked_at) : null;
+  const isStale = checked && !Number.isNaN(checked.getTime()) && Date.now() - checked.getTime() > priceMaxAge;
+  const details = [
+    price.refresh_error ? "Refresh failed" : "",
+    isStale ? `<span class="price-stale" data-checked-at="${escapeHtml(price.checked_at)}">${staleLabel(checked.getTime(), Date.now())}</span>` : "",
+  ].filter(Boolean).join(" · ");
+  const meta = details ? `<span class="price-meta">${details}</span>` : "";
+  if (price.status === "unavailable") return `<span class="price-subtle">Price unavailable</span>${meta}`;
+  if (price.status === "free") return `<span class="price">Free</span>${meta}`;
   const money = (amount) => {
     try {
       return escapeHtml(new Intl.NumberFormat("en-US", {
@@ -47,7 +61,7 @@ function priceMarkup(price, pending = false) {
   };
   const final = money(price.final);
   const initial = money(price.initial);
-  return `<span class="price">${final}</span>${price.discount > 0 ? `<span class="original">${initial}</span><span class="discount">−${price.discount}%</span>` : ""}`;
+  return `<span class="price">${final}</span>${price.discount > 0 ? `<span class="original">${initial}</span><span class="discount">−${price.discount}%</span>` : ""}${meta}`;
 }
 
 function largestDiscount(game, currentPrices) {
@@ -75,21 +89,55 @@ function render() {
     const discount = largestDiscount(game, prices);
     const saleLabel = discount > 0 ? `<span class="sale-label">${escapeHtml(discount)}% off!</span>` : "";
     const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
-    const offers = game.offers.map((offer) => `
+    const offers = game.offers.map((offer) => {
+      const key = `${game.id}:${offer.store}`;
+      const price = prices[key];
+      const pending = refreshing || refreshingOffers.has(key);
+      const checked = price?.checked_at ? new Date(price.checked_at) : null;
+      const title = !pending && checked && !Number.isNaN(checked.getTime())
+        ? ` title="Last checked: ${escapeHtml(checked.toLocaleString())}"` : "";
+      return `
       <div class="offer"><a class="store-name" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer"><span class="store-icon ${offer.store}">${offer.store === "steam" ? "S" : offer.store === "gog" ? "G" : "E"}</span>${storeName(offer.store)} <span class="external">↗</span></a>
-        <div class="offer-price">${priceMarkup(prices[`${game.id}:${offer.store}`], refreshingOffers.has(`${game.id}:${offer.store}`))}</div>
-        <button class="refresh-offer" data-refresh-offer="${game.id}" data-store="${offer.store}" title="Refresh ${storeName(offer.store)} price" aria-label="Refresh ${storeName(offer.store)} price for ${escapeHtml(game.title)}" ${refreshing || refreshingOffers.has(`${game.id}:${offer.store}`) ? "disabled" : ""}>${refreshIcon}</button>
+        <div class="offer-price"${title}>${priceMarkup(price, pending)}</div>
+        <button class="refresh-offer" data-refresh-offer="${game.id}" data-store="${offer.store}" title="Refresh ${storeName(offer.store)} price" aria-label="Refresh ${storeName(offer.store)} price for ${escapeHtml(game.title)}" ${pending ? "disabled" : ""}>${refreshIcon}</button>
         ${game.offers.length > 1 ? `<button class="unlink" data-unlink="${game.id}" data-store="${offer.store}" title="Unlink ${storeName(offer.store)}" aria-label="Unlink ${storeName(offer.store)}">×</button>` : ""}
-      </div>`).join("");
+      </div>`;
+    }).join("");
     return `<article class="card"><div class="cover">${image}${saleLabel}<button class="remove" data-remove="${game.id}" aria-label="Remove ${escapeHtml(game.title)}" title="Remove game">×</button></div>
       <div class="card-body"><div class="game-kicker">YOUR WISHLIST</div><h3>${escapeHtml(game.title)}</h3><div class="offers">${offers}</div>
       ${game.offers.length < 3 ? `<button class="link-store" data-link="${game.id}">＋ Link another store listing</button>` : ""}</div></article>`;
   }).join("");
+  schedulePriceAgeUpdate();
+}
+
+function schedulePriceAgeUpdate() {
+  clearTimeout(staleTimer);
+  const now = Date.now();
+  let nextExpiry = Infinity;
+  let nextHour = Infinity;
+  for (const price of Object.values(prices)) {
+    if (!price?.checked_at || price.status === "error") continue;
+    const checked = Date.parse(price.checked_at);
+    if (!Number.isFinite(checked)) continue;
+    const expires = checked + priceMaxAge + 1;
+    if (expires > now) nextExpiry = Math.min(nextExpiry, expires);
+    else nextHour = Math.min(nextHour, checked + (Math.floor((now - checked) / priceHour) + 1) * priceHour);
+  }
+  const nextUpdate = Math.min(nextExpiry, nextHour);
+  staleTimer = Number.isFinite(nextUpdate) ? setTimeout(() => {
+    if (Date.now() >= nextExpiry) return render();
+    const currentTime = Date.now();
+    document.querySelectorAll(".price-stale").forEach((label) => {
+      label.textContent = staleLabel(Date.parse(label.dataset.checkedAt), currentTime);
+    });
+    schedulePriceAgeUpdate();
+  }, Math.min(nextUpdate - now, 2147483647)) : null;
 }
 
 async function load() {
   const data = await api("/api/wishlist");
   games = data.games;
+  prices = data.prices || {};
   currentCountry = data.country;
   $("#country").value = data.country;
   render();
@@ -99,15 +147,20 @@ async function refreshPrices() {
   const version = ++refreshVersion;
   refreshing = true;
   refreshingOffers.clear();
-  prices = {};
   render();
   $("#refresh").disabled = true;
   try {
     const data = await api("/api/prices");
     if (version !== refreshVersion) return;
+    if (data.country !== currentCountry) {
+      notice("Region changed in another session. Reload the page before checking prices.", true);
+      return;
+    }
     prices = data.prices;
     render();
-    notice(`Prices checked for ${data.country} just now.`);
+    const failed = Object.values(prices).some((price) => price.status === "error" || price.refresh_error);
+    notice(failed ? "Some prices could not be refreshed; cached prices are shown where available."
+      : `Prices checked for ${data.country} just now.`, failed);
   } catch (error) {
     if (version === refreshVersion) notice(error.message, true);
   } finally {
@@ -131,17 +184,21 @@ async function refreshOffer(gameId, store) {
     games.some((entry) => entry.id === gameId && entry.offers.some(
       (item) => item.store === store && item.product_id === request.productId
     ));
+  const markFailed = () => {
+    prices[key] = prices[key] && prices[key].status !== "error"
+      ? { ...prices[key], refresh_error: true } : { status: "error" };
+  };
   try {
     const data = await api(`/api/prices/${gameId}/${store}`);
     if (isCurrent()) {
       if (data.country === currentCountry) prices[key] = data.price;
       else {
-        prices[key] = { status: "error" };
+        markFailed();
         notice("Region changed in another session. Reload the page before checking prices.", true);
       }
     }
   } catch {
-    if (isCurrent()) prices[key] = { status: "error" };
+    if (isCurrent()) markFailed();
   } finally {
     if (refreshingOffers.get(key) === request) {
       refreshingOffers.delete(key);

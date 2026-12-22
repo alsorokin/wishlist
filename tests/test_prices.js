@@ -5,6 +5,8 @@ const test = require("node:test");
 
 const elements = new Map();
 const context = vm.createContext({
+  setTimeout: () => 1,
+  clearTimeout: () => {},
   document: {
     querySelector(selector) {
       if (!elements.has(selector)) elements.set(selector, {
@@ -42,6 +44,25 @@ test("keeps other currencies and handles currencies without fractional units", (
   assert.match(markup({ status: "priced", currency: "EUR", initial: 299, final: 299, discount: 0 }), /€2\.99/);
   assert.match(markup({ status: "priced", currency: "JPY", initial: 30200, final: 30200, discount: 0 }), /¥302/);
   assert.match(markup({ status: "priced", currency: "CAD", initial: 299, final: 299, discount: 0 }), /CA\$2\.99/);
+});
+
+test("warns only when a checked price is more than 24 hours old", () => {
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  context.testNow = now;
+  vm.runInContext("var originalNow = Date.now; Date.now = () => testNow", context);
+  try {
+    for (const [age, stale] of [[86400000 - 1, false], [86400000, false], [86400001, true]]) {
+      const checked_at = new Date(now - age).toISOString();
+      assert.equal(markup({ status: "free", checked_at }).includes("Stale (24h)"), stale);
+    }
+    assert.doesNotMatch(markup({ status: "free", checked_at: "invalid" }), /Stale/);
+    assert.doesNotMatch(markup({ status: "free" }), /Stale/);
+    assert.match(markup({ status: "free", checked_at: new Date(now - 27.5 * 3600000).toISOString() }), /Stale \(27h\)/);
+    assert.match(markup({ status: "unavailable", checked_at: new Date(now - 86400001).toISOString(),
+                          refresh_error: true }), /Refresh failed.*Stale/);
+  } finally {
+    vm.runInContext("Date.now = originalNow", context);
+  }
 });
 
 function sortedIds(list, currentPrices, mode) {
@@ -164,6 +185,8 @@ test("prices load only on explicit refresh, not startup, add, link, or region ch
   let wishlist = [];
   let releasePrice;
   const fresh = vm.createContext({
+    setTimeout: () => 1,
+    clearTimeout: () => {},
     document: {
       querySelector(selector) {
         if (!ui.has(selector)) ui.set(selector, {
@@ -260,7 +283,8 @@ test("refreshing one listing preserves other prices and handles failures", async
   assert.match(cards.innerHTML, /50% off!/);
   context.fetch = async () => { throw new Error("offline"); };
   await click();
-  assert.match(cards.innerHTML, /Couldn’t load price/);
+  assert.match(cards.innerHTML, /\$5\.00/);
+  assert.match(cards.innerHTML, /Refresh failed/);
   assert.match(cards.innerHTML, /\$20\.00/);
 });
 
@@ -319,4 +343,85 @@ test("a region change discards an in-flight single price", async () => {
   await pending;
   assert.match(elements.get("#games").innerHTML, /Select Refresh prices/);
   assert.doesNotMatch(elements.get("#games").innerHTML, />Free</);
+});
+
+test("loads cached prices without refreshing and shows their age and failed refresh", async () => {
+  const ui = new Map();
+  const calls = [];
+  const fresh = vm.createContext({
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    document: {
+      querySelector(selector) {
+        if (!ui.has(selector)) ui.set(selector, {
+          listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
+        });
+
+        return ui.get(selector);
+      },
+    },
+    fetch: async (path) => {
+      calls.push(path);
+      return { ok: true, json: async () => ({
+        country: "US",
+        games: [{ id: 1, title: "Game", image: "", offers: [{ store: "steam", product_id: "10", url: "" }] }],
+        prices: { "1:steam": { status: "priced", currency: "USD", initial: 1000, final: 500,
+                                discount: 50, checked_at: "2026-01-01T12:00:00+00:00", refresh_error: true } },
+      }) };
+    },
+  });
+  vm.runInContext(fs.readFileSync("static/app.js", "utf8"), fresh);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["/api/wishlist"]);
+  assert.match(ui.get("#games").innerHTML, /\$5\.00/);
+  assert.match(ui.get("#games").innerHTML, /class="offer-price" title="Last checked: [^"]+"/);
+  assert.match(ui.get("#games").innerHTML, /Refresh failed/);
+  assert.doesNotMatch(ui.get("#games").innerHTML, />Checked /);
+  assert.match(ui.get("#games").innerHTML, /Stale \(\d+h\)/);
+  assert.match(ui.get("#games").innerHTML, /50% off!/);
+});
+
+test("marks a price stale while the page remains open without fetching prices", async () => {
+  let now = Date.parse("2026-12-22T12:00:00Z");
+  const checkedAt = new Date(now - 86400000 + 10).toISOString();
+  const label = { dataset: { checkedAt }, textContent: "" };
+  let timer;
+  let delay;
+  const calls = [];
+  const ui = new Map();
+  class Clock extends Date { static now() { return now; } }
+  const fresh = vm.createContext({
+    Date: Clock,
+    setTimeout(callback, ms) { timer = callback; delay = ms; return 1; },
+    clearTimeout() {},
+    document: {
+      querySelectorAll() { return [label]; },
+      querySelector(selector) {
+        if (!ui.has(selector)) ui.set(selector, {
+          listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
+        });
+        return ui.get(selector);
+      },
+    },
+    fetch: async (path) => {
+      calls.push(path);
+      return { ok: true, json: async () => ({
+        country: "US",
+        games: [{ id: 1, title: "Game", image: "", offers: [{ store: "steam", product_id: "10", url: "" }] }],
+        prices: { "1:steam": { status: "free", checked_at: checkedAt } },
+      }) };
+    },
+  });
+  vm.runInContext(fs.readFileSync("static/app.js", "utf8"), fresh);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(delay, 11);
+  assert.doesNotMatch(ui.get("#games").innerHTML, /Stale/);
+  now += delay;
+  timer();
+  assert.match(ui.get("#games").innerHTML, /Stale \(24h\)/);
+  assert.equal(delay, 3600000 - 1);
+  now += delay;
+  timer();
+  assert.equal(label.textContent, "Stale (25h)");
+  assert.deepEqual(calls, ["/api/wishlist"]);
 });

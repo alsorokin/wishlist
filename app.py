@@ -10,6 +10,7 @@ import threading
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -49,6 +50,17 @@ def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS price_cache (
+                game_id INTEGER NOT NULL,
+                store TEXT NOT NULL,
+                country TEXT NOT NULL,
+                price TEXT,
+                checked_at TEXT,
+                attempted_at TEXT NOT NULL,
+                refresh_failed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (game_id, store, country),
+                FOREIGN KEY (game_id, store) REFERENCES offers(game_id, store) ON DELETE CASCADE
             );
         """)
 
@@ -475,6 +487,54 @@ def list_games(db):
     return games
 
 
+def cached_price(row):
+    price = json.loads(row["price"]) if row["price"] else {"status": "error"}
+    if row["checked_at"]:
+        price["checked_at"] = row["checked_at"]
+    if row["refresh_failed"] and row["price"]:
+        price["refresh_error"] = True
+    return price
+
+
+def list_cached_prices(db, country):
+    return {f"{row['game_id']}:{row['store']}": cached_price(row) for row in db.execute(
+        "SELECT * FROM price_cache WHERE country = ?", (country,)
+    )}
+
+
+def check_price(offer, country):
+    attempted_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    try:
+        price = get_price(offer, country)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        price = {"status": "error"}
+    return price, attempted_at
+
+
+def cache_price(db, game_id, offer, country, price, attempted_at):
+    failed = price.get("status") == "error"
+    db.execute("""
+        INSERT INTO price_cache
+            (game_id, store, country, price, checked_at, attempted_at, refresh_failed)
+        SELECT game_id, store, ?, ?, ?, ?, ? FROM offers
+        WHERE game_id = ? AND store = ? AND product_id = ?
+        ON CONFLICT (game_id, store, country) DO UPDATE SET
+            price = CASE WHEN excluded.refresh_failed THEN price_cache.price ELSE excluded.price END,
+            checked_at = CASE WHEN excluded.refresh_failed THEN price_cache.checked_at ELSE excluded.checked_at END,
+            attempted_at = excluded.attempted_at,
+            refresh_failed = excluded.refresh_failed
+        WHERE excluded.attempted_at >= price_cache.attempted_at
+    """, (country, None if failed else json.dumps(price), None if failed else attempted_at,
+          attempted_at, int(failed), game_id, offer["store"], offer["product_id"]))
+    db.commit()
+    row = db.execute(
+        "SELECT price_cache.* FROM price_cache JOIN offers USING (game_id, store) "
+        "WHERE game_id = ? AND store = ? AND country = ? AND product_id = ?",
+        (game_id, offer["store"], country, offer["product_id"]),
+    ).fetchone()
+    return cached_price(row) if row else price
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, value):
         body = json.dumps(value).encode()
@@ -511,7 +571,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with connect() as db:
                 if parsed.path == "/api/wishlist":
-                    return self.send_json(200, {"country": get_country(db), "games": list_games(db)})
+                    country = get_country(db)
+                    return self.send_json(200, {"country": country, "games": list_games(db),
+                                                "prices": list_cached_prices(db, country)})
                 offer_match = re.fullmatch(r"/api/prices/([0-9]+)/(steam|gog|epic)", parsed.path)
                 if offer_match:
                     game_id = int(offer_match.group(1))
@@ -526,10 +588,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(404, {"error": "Offer not found."})
                     country = get_country(db)
                     offer = dict(row)
-                    try:
-                        price = get_price(offer, country)
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                        price = {"status": "error"}
+                    price, attempted_at = check_price(offer, country)
+                    price = cache_price(db, game_id, offer, country, price, attempted_at)
                     return self.send_json(200, {
                         "country": country,
                         "key": f"{game_id}:{store}",
@@ -558,13 +618,11 @@ class Handler(BaseHTTPRequestHandler):
                     )]
                     prices = {}
                     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                        futures = {pool.submit(get_price, offer, country): offer for offer in offers}
+                        futures = {pool.submit(check_price, offer, country): offer for offer in offers}
                         for future, offer in futures.items():
                             key = f"{offer['game_id']}:{offer['store']}"
-                            try:
-                                prices[key] = future.result()
-                            except (OSError, ValueError, KeyError, TypeError):
-                                prices[key] = {"status": "error"}
+                            price, attempted_at = future.result()
+                            prices[key] = cache_price(db, offer["game_id"], offer, country, price, attempted_at)
                     return self.send_json(200, {"country": country, "prices": prices})
             static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}

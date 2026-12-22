@@ -283,6 +283,76 @@ class ApiTests(unittest.TestCase):
         get_price.side_effect = OSError("offline")
         self.assertEqual(self.request(f"/api/prices/{game_id}/steam")[1]["price"], {"status": "error"})
 
+    @patch("app.get_price")
+    def test_price_cache_persists_per_region_and_preserves_failed_refresh(self, get_price):
+        game_id = self.request("/api/games", {
+            "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
+        })[1]["id"]
+        key = f"{game_id}:steam"
+        get_price.return_value = {"status": "priced", "currency": "USD", "initial": 1000, "final": 500, "discount": 50}
+        us_price = self.request(f"/api/prices/{game_id}/steam")[1]["price"]
+        self.assertIn("checked_at", us_price)
+        app.init_db()
+        get_price.reset_mock()
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"][key], us_price)
+        get_price.assert_not_called()
+
+        get_price.side_effect = OSError("offline")
+        failed = self.request(f"/api/prices/{game_id}/steam")[1]["price"]
+        self.assertEqual(failed, {**us_price, "refresh_error": True})
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"][key], failed)
+
+        self.request("/api/settings", {"country": "DE"})
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"], {})
+        get_price.side_effect = None
+        get_price.return_value = {"status": "free"}
+        de_price = self.request("/api/prices")[1]["prices"][key]
+        self.assertEqual(de_price["status"], "free")
+        self.request("/api/settings", {"country": "US"})
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"][key], failed)
+        get_price.return_value = {"status": "unavailable"}
+        refreshed = self.request("/api/prices")[1]["prices"][key]
+        self.assertEqual(refreshed["status"], "unavailable")
+        self.assertNotIn("refresh_error", refreshed)
+        self.request(f"/api/games/{game_id}", method="DELETE")
+        with app.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+
+    def test_price_cache_rejects_out_of_order_or_replaced_offers(self):
+        game_id = self.request("/api/games", {
+            "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
+        })[1]["id"]
+        offer = {"store": "steam", "product_id": "10"}
+        with app.connect() as db:
+            new = app.cache_price(db, game_id, offer, "US", {"status": "free"}, "2026-01-02T00:00:00+00:00")
+            old = app.cache_price(db, game_id, offer, "US", {"status": "unavailable"}, "2026-01-01T00:00:00+00:00")
+            self.assertEqual(old, new)
+            wrong = app.cache_price(db, game_id, {"store": "steam", "product_id": "11"}, "US",
+                                    {"status": "unavailable"}, "2026-01-03T00:00:00+00:00")
+            self.assertEqual(wrong, {"status": "unavailable"})
+            self.assertEqual(app.list_cached_prices(db, "US")[f"{game_id}:steam"], new)
+
+    @patch("app.get_price")
+    def test_bulk_refresh_preserves_failed_prices_and_updates_other_stores(self, get_price):
+        game_id = self.request("/api/games", {
+            "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
+        })[1]["id"]
+        self.request(f"/api/games/{game_id}/offers", {
+            "store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game",
+        })
+        get_price.return_value = {"status": "free"}
+        self.request(f"/api/prices/{game_id}/steam")
+        def result(offer, country):
+            if offer["store"] == "steam":
+                raise OSError("offline")
+            return {"status": "unavailable"}
+        get_price.side_effect = result
+        prices = self.request("/api/prices")[1]["prices"]
+        self.assertEqual(prices[f"{game_id}:steam"]["status"], "free")
+        self.assertTrue(prices[f"{game_id}:steam"]["refresh_error"])
+        self.assertEqual(prices[f"{game_id}:gog"]["status"], "unavailable")
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"], prices)
+
     @patch("app.import_product")
     @patch("app.steam_wishlist")
     def test_import_adds_links_skips_duplicates_and_reports_failures(self, source, product):
