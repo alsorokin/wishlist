@@ -27,7 +27,7 @@ vm.runInContext(fs.readFileSync("static/app.js", "utf8"), context);
 
 function markup(price) {
   context.testPrice = price;
-  return vm.runInContext("priceMarkup(testPrice)", context);
+  return vm.runInContext('priceMarkup(testPrice, false, {store:"steam", url:""})', context);
 }
 
 test("formats sale prices consistently regardless of store-provided formatting", () => {
@@ -76,7 +76,7 @@ function offerOrder(offers, currentPrices) {
   context.testOffers = offers;
   context.testOfferPrices = currentPrices;
   return Array.from(vm.runInContext(
-    "sortedOffers({ id: 1, offers: testOffers }, testOfferPrices).map(offer => offer.store)", context
+    "rankedOffers({ id: 1, offers: testOffers }, testOfferPrices).map(entry => entry.offer.store)", context
   ));
 }
 
@@ -102,6 +102,7 @@ test("keeps priced listings in their original order when currencies differ", () 
     "1:epic": { status: "priced", currency: "USD", final: 50 },
   };
   assert.deepEqual(offerOrder(offers, currentPrices), ["steam", "gog", "epic"]);
+  assert.equal(vm.runInContext("rankedOffers({ id: 1, offers: testOffers }, testOfferPrices).some(entry => entry.lowest)", context), false);
   currentPrices["1:gog"] = { status: "error" };
   assert.deepEqual(offerOrder(offers, currentPrices), ["epic", "steam", "gog"]);
 });
@@ -161,6 +162,45 @@ test("changing the sort control reorders rendered cards and keeps the selection 
   assert.equal(sort.value, "sales");
 });
 
+test("filtering never replaces a populated collection with the welcome screen", () => {
+  const filter = elements.get("#filter");
+  vm.runInContext('games = []; render()', context);
+  assert.equal(elements.get("#welcome").hidden, false);
+  assert.equal(elements.get("#collection").hidden, true);
+  vm.runInContext('games = ["Heavy Rain", "Wizardry"].map((title, id) => ({ title, id, offers: [] })); render()', context);
+  filter.value = " HEAVY  ra ";
+  filter.listeners.input();
+  assert.match(elements.get("#games").innerHTML, /Heavy Rain/);
+  assert.doesNotMatch(elements.get("#games").innerHTML, /Wizardry/);
+  filter.value = "not saved";
+  filter.listeners.input();
+  assert.equal(elements.get("#no-matches").hidden, false);
+  assert.equal(elements.get("#welcome").hidden, true);
+  assert.equal(elements.get("#collection").hidden, false);
+  assert.equal(elements.get("#count").textContent, "0 of 2 games");
+  filter.focus = () => {};
+  elements.get("#clear-filter").listeners.click();
+  assert.match(elements.get("#games").innerHTML, /Wizardry/);
+  assert.equal(elements.get("#no-matches").hidden, true);
+});
+
+test("sale count counts games, and the sale toggle combines with the title filter", () => {
+  vm.runInContext(`games = ["Heavy Rain","Rain World"].map((title,id) => ({title,id,offers:[{store:"steam"},{store:"gog"}]}));
+    prices = {"0:steam":{status:"priced",discount:50}, "0:gog":{status:"priced",discount:20}}; render()`, context);
+  assert.equal(elements.get("#count").textContent, "2 games · 1 on sale");
+  const toggle = elements.get("#sale-only");
+  toggle.checked = true;
+  toggle.listeners.change();
+  assert.equal(elements.get("#count").textContent, "1 of 2 games");
+  assert.doesNotMatch(elements.get("#games").innerHTML, /Rain World/);
+  elements.get("#filter").value = "world";
+  elements.get("#filter").listeners.input();
+  assert.equal(elements.get("#no-matches").hidden, false);
+  elements.get("#clear-filter").listeners.click();
+  assert.equal(toggle.checked, false);
+  assert.match(elements.get("#games").innerHTML, /Rain World/);
+});
+
 test("sort selection survives page reload and tolerates unavailable or invalid storage", async () => {
   const saved = new Map();
   const storage = {
@@ -176,7 +216,7 @@ test("sort selection survives page reload and tolerates unavailable or invalid s
       document: {
         querySelector(selector) {
           if (!ui.has(selector)) ui.set(selector, {
-            value: selector === "#sort" ? "date" : "",
+            value: selector === "#sort" ? "sales" : "",
             listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
           });
           return ui.get(selector);
@@ -205,7 +245,7 @@ test("sort selection survives page reload and tolerates unavailable or invalid s
               ui.get("#games").innerHTML.indexOf(`<h3>${first === "Alpha" ? "Zulu" : "Alpha"}</h3>`));
   }
   saved.set("wishlist-sort", "invalid");
-  assert.equal((await page(storage)).get("#sort").value, "date");
+  assert.equal((await page(storage)).get("#sort").value, "sales");
   const blocked = await page({
     getItem() { throw new Error("blocked"); },
     setItem() { throw new Error("blocked"); },
@@ -223,12 +263,13 @@ test("card sale label shows the largest linked-store discount only while a sale 
     ] }];
     prices = {
       "1:steam": { status: "priced", currency: "USD", final: 100, discount: 25 },
-      "1:gog": { status: "priced", currency: "USD", final: 100, discount: 60 },
+      "1:gog": { status: "priced", currency: "USD", initial: 200, final: 80, discount: 60 },
     };
     render();
   `, context);
   const cards = elements.get("#games");
   assert.match(cards.innerHTML, /class="sale-label">60% off!</);
+  assert.match(cards.innerHTML, /class="offer best">.*?class="original">\$2\.00<\/span><span class="discount">−60%/);
   for (const price of [
     { status: "priced", currency: "USD", final: 100, discount: 0 },
     { status: "error", discount: 90 },
@@ -334,7 +375,7 @@ test("prices load only on explicit refresh, not startup, add, link, or region ch
   assert.equal(ui.get("#refresh").disabled, false);
 });
 
-test("refreshing one listing preserves other prices and handles failures", async () => {
+test("refresh this game checks its linked stores and preserves cached prices on partial failure", async () => {
   vm.runInContext(`
     currentCountry = "US";
     games = [{ id: 8, title: "Game", image: "", offers: [
@@ -347,30 +388,30 @@ test("refreshing one listing preserves other prices and handles failures", async
     render();
   `, context);
   const cards = elements.get("#games");
-  assert.match(cards.innerHTML, /aria-label="Refresh Steam price for Game"/);
-  assert.ok(cards.innerHTML.indexOf('class="store-icon gog"') < cards.innerHTML.indexOf('class="store-icon steam"'));
+  assert.match(cards.innerHTML, /class="offer best"><a[^>]*><span class="price">\$20\.00<\/span> on GOG/);
   const paths = [];
   let release;
   context.fetch = async (path) => {
     paths.push(path);
+    if (path.endsWith("/gog")) throw new Error("offline");
     await new Promise((resolve) => { release = resolve; });
     return { ok: true, json: async () => ({
       country: "US", key: "8:steam",
       price: { status: "priced", currency: "USD", initial: 1000, final: 500, discount: 50 },
     }) };
   };
-  const button = { dataset: { refreshOffer: "8", store: "steam" } };
+  const button = { dataset: { refreshGame: "8" } };
   const click = () => cards.listeners.click({ target: { closest: (selector) =>
-    selector === "[data-refresh-offer]" ? button : null } });
+    selector === "[data-refresh-game]" ? button : null } });
   const pending = click();
   assert.match(cards.innerHTML, /Checking price…/);
   await click();
-  assert.deepEqual(paths, ["/api/prices/8/steam"]);
+  assert.deepEqual(paths, ["/api/prices/8/steam", "/api/prices/8/gog"]);
   release();
   await pending;
   assert.match(cards.innerHTML, /\$5\.00/);
   assert.match(cards.innerHTML, /\$20\.00/);
-  assert.ok(cards.innerHTML.indexOf('class="store-icon steam"') < cards.innerHTML.indexOf('class="store-icon gog"'));
+  assert.match(cards.innerHTML, /class="offer best"><a[^>]*><span class="price">\$5\.00<\/span> on Steam/);
   assert.match(cards.innerHTML, /50% off!/);
   context.fetch = async () => { throw new Error("offline"); };
   await click();
@@ -396,9 +437,9 @@ test("a full refresh supersedes a pending single refresh", async () => {
       "9:steam": { status: "priced", currency: "USD", initial: 100, final: 100 },
     } }) };
   };
-  const button = { dataset: { refreshOffer: "9", store: "steam" } };
+  const button = { dataset: { refreshGame: "9" } };
   const pending = elements.get("#games").listeners.click({ target: { closest: (selector) =>
-    selector === "[data-refresh-offer]" ? button : null } });
+    selector === "[data-refresh-game]" ? button : null } });
   await elements.get("#refresh").listeners.click();
   release();
   await pending;
@@ -425,9 +466,9 @@ test("a region change discards an in-flight single price", async () => {
       ] }],
     } };
   };
-  const button = { dataset: { refreshOffer: "9", store: "steam" } };
+  const button = { dataset: { refreshGame: "9" } };
   const pending = elements.get("#games").listeners.click({ target: { closest: (selector) =>
-    selector === "[data-refresh-offer]" ? button : null } });
+    selector === "[data-refresh-game]" ? button : null } });
   elements.get("#country").value = "DE";
   await elements.get("#country-form").listeners.submit({ preventDefault() {} });
   release();
@@ -465,7 +506,7 @@ test("loads cached prices without refreshing and shows their age and failed refr
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, ["/api/wishlist"]);
   assert.match(ui.get("#games").innerHTML, /\$5\.00/);
-  assert.match(ui.get("#games").innerHTML, /class="offer-price" title="Last checked: [^"]+"/);
+  assert.match(ui.get("#games").innerHTML, /title="Last checked: [^"]+"/);
   assert.match(ui.get("#games").innerHTML, /Refresh failed/);
   assert.doesNotMatch(ui.get("#games").innerHTML, />Checked /);
   assert.match(ui.get("#games").innerHTML, /Stale \(\d+h\)/);

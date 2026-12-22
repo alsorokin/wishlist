@@ -15,7 +15,7 @@
   </header>
 
   <main>
-    <section class="intro">
+    <section class="intro" id="welcome" hidden>
       <div>
         <div class="eyebrow"><span class="live-dot"></span> YOUR NEXT ADVENTURE AWAITS</div>
         <h1>All your games.<br><em>One little list.</em></h1>
@@ -26,30 +26,41 @@
       <div class="intro-art" aria-hidden="true"><span>✦</span><strong>WISHLIST<br>MODE<br>ON<span>.</span></strong><small>GOOD GAMES AHEAD ↗</small></div>
     </section>
 
-    <section class="wishlist">
+    <div id="notice" role="status" aria-live="polite"></div>
+    <section class="wishlist" id="collection" hidden>
       <div class="section-heading">
-        <div><div class="eyebrow muted">THE COLLECTION</div><h2>Your wishlist <span id="count">0</span></h2></div>
+        <div><h1>Your wishlist</h1><p class="collection-summary"><span aria-hidden="true">✦</span> <span id="count" aria-live="polite"></span></p></div>
+        <div class="actions">
+          <button class="primary" id="collection-search">＋ &nbsp; Add a game</button>
+          <button class="secondary" id="collection-import">Import wishlist</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <input id="filter" type="search" placeholder="Filter your wishlist…" aria-label="Filter your wishlist by title">
+        <label class="sale-filter"><input type="checkbox" id="sale-only"> On sale</label>
+        <div class="sort-controls">
+          <label for="sort">Sort by</label>
+          <select id="sort">
+            <option value="sales">Biggest discount</option>
+            <option value="date">Date added</option>
+            <option value="alphabetical">Alphabetical</option>
+          </select>
+        </div>
         <div class="controls">
-          <form id="country-form">
-            <label for="country">REGION</label>
+          <details id="region">
+            <summary>Prices for <span id="region-name"></span></summary>
+            <form id="country-form">
+            <label for="country">Two-letter country code</label>
             <input id="country" name="country" maxlength="2" minlength="2" pattern="[A-Za-z]{2}" aria-label="Two-letter country code" required>
             <button type="submit" class="small-button">Save</button>
-          </form>
+            <p class="store-note">Store availability and currency may vary by region.</p>
+            </form>
+          </details>
           <button id="refresh" class="secondary"><svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>Refresh prices</button>
         </div>
       </div>
-      <div class="store-note">Prices shown for your two-letter country code. Store availability and currency may vary.</div>
-      <div class="sort-controls">
-        <label for="sort">Sort by</label>
-        <select id="sort">
-          <option value="date">Date added</option>
-          <option value="sales">Largest sales first</option>
-          <option value="alphabetical">Alphabetical</option>
-        </select>
-      </div>
-      <div id="notice" role="status" aria-live="polite"></div>
       <div id="games" class="games"></div>
-      <div id="empty" class="empty" hidden><div class="empty-icon">✧</div><h3>Your list is looking a little empty</h3><p>Find a game you've had your eye on and add it here.</p><button class="secondary" id="empty-search">Find your first game &nbsp; ↗</button></div>
+      <p id="no-matches" role="status" hidden>No games match this filter. <button class="small-button" id="clear-filter">Clear filter</button></p>
     </section>
   </main>
   <footer><span>✳ &nbsp; CHECKPOINT</span><span>MADE FOR THE GAMES YOU CAN'T STOP THINKING ABOUT.</span></footer>

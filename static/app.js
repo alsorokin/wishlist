@@ -4,7 +4,6 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 })[char]);
 const normalized = (title) => title.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 const storeName = (store) => store === "steam" ? "Steam" : store === "gog" ? "GOG" : "Epic Games";
-const refreshIcon = '<svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>';
 const priceHour = 60 * 60 * 1000;
 const priceMaxAge = 24 * priceHour;
 let games = [];
@@ -37,10 +36,14 @@ function staleLabel(checked, now) {
   return `Stale (${Math.floor((now - checked) / priceHour)}h)`;
 }
 
-function priceMarkup(price, pending = false) {
-  if (pending) return '<span class="price-subtle">Checking price…</span>';
-  if (!price) return `<span class="price-subtle">${refreshing ? "Checking price…" : "Select Refresh prices"}</span>`;
-  if (price.status === "error") return '<span class="price-subtle">Couldn’t load price</span>';
+function priceMarkup(price, pending, offer) {
+  const store = storeName(offer.store);
+  const link = (text) => `<a class="deal" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer">${text} <span class="external">↗</span></a>`;
+  const unknown = (status) => `${link(store)} <span class="price-subtle">${status}</span>`;
+  const deal = (amount) => link(`<span class="price">${amount}</span> on ${store}`);
+  if (pending) return unknown("Checking price…");
+  if (!price) return unknown("Select Refresh prices");
+  if (price.status === "error") return unknown("Couldn’t load price");
   const checked = price.checked_at ? new Date(price.checked_at) : null;
   const isStale = checked && !Number.isNaN(checked.getTime()) && Date.now() - checked.getTime() > priceMaxAge;
   const details = [
@@ -48,8 +51,8 @@ function priceMarkup(price, pending = false) {
     isStale ? `<span class="price-stale" data-checked-at="${escapeHtml(price.checked_at)}">${staleLabel(checked.getTime(), Date.now())}</span>` : "",
   ].filter(Boolean).join(" · ");
   const meta = details ? `<span class="price-meta">${details}</span>` : "";
-  if (price.status === "unavailable") return `<span class="price-subtle">Price unavailable</span>${meta}`;
-  if (price.status === "free") return `<span class="price">Free</span>${meta}`;
+  if (price.status === "unavailable") return `${unknown("Price unavailable")}${meta}`;
+  if (price.status === "free") return `${deal("Free")}${meta}`;
   const money = (amount) => {
     try {
       return escapeHtml(new Intl.NumberFormat("en-US", {
@@ -61,7 +64,8 @@ function priceMarkup(price, pending = false) {
   };
   const final = money(price.final);
   const initial = money(price.initial);
-  return `<span class="price">${final}</span>${price.discount > 0 ? `<span class="original">${initial}</span><span class="discount">−${price.discount}%</span>` : ""}${meta}`;
+  const sale = price.discount > 0 ? `<span class="original">${initial}</span><span class="discount">−${escapeHtml(price.discount)}%</span>` : "";
+  return `${deal(final)}${sale}${meta}`;
 }
 
 function largestDiscount(game, currentPrices) {
@@ -71,7 +75,7 @@ function largestDiscount(game, currentPrices) {
   }));
 }
 
-function sortedOffers(game, currentPrices) {
+function rankedOffers(game, currentPrices) {
   const entries = game.offers.map((offer, index) => {
     const price = currentPrices[`${game.id}:${offer.store}`];
     const priced = price?.status === "priced" && Number.isFinite(price.final) && price.final >= 0 &&
@@ -82,7 +86,10 @@ function sortedOffers(game, currentPrices) {
     .map((entry) => entry.price.currency.toUpperCase()));
   return entries.sort((a, b) => a.rank - b.rank ||
     (a.rank === 1 && currencies.size === 1 ? a.price.final - b.price.final : 0) || a.index - b.index)
-    .map((entry) => entry.offer);
+    .map((entry, index) => ({
+      ...entry,
+      lowest: index === 0 && (entry.rank === 0 || (entry.rank === 1 && currencies.size === 1)),
+    }));
 }
 
 function sortedGames(list, currentPrices, mode) {
@@ -97,29 +104,38 @@ function sortedGames(list, currentPrices, mode) {
 }
 
 function render() {
-  $("#count").textContent = games.length;
-  $("#empty").hidden = games.length > 0;
-  $("#games").innerHTML = sortedGames(games, prices, $("#sort").value).map((game) => {
+  $("#welcome").hidden = games.length > 0;
+  $("#collection").hidden = !games.length;
+  const filter = $("#filter");
+  const saleOnly = $("#sale-only");
+  if (!games.length) { filter.value = ""; saleOnly.checked = false; }
+  const query = normalized(filter.value || "");
+  const discounted = new Set(games.filter((game) => largestDiscount(game, prices) > 0));
+  const visible = games.filter((game) => (!query || normalized(game.title).includes(query)) &&
+    (!saleOnly.checked || discounted.has(game)));
+  const total = `${games.length} ${games.length === 1 ? "game" : "games"}`;
+  $("#count").textContent = query || saleOnly.checked ? `${visible.length} of ${total}` : `${total} · ${discounted.size} on sale`;
+  $("#no-matches").hidden = !games.length || visible.length > 0;
+  $("#games").innerHTML = sortedGames(visible, prices, $("#sort").value).map((game) => {
     const discount = largestDiscount(game, prices);
     const saleLabel = discount > 0 ? `<span class="sale-label">${escapeHtml(discount)}% off!</span>` : "";
     const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
-    const offers = sortedOffers(game, prices).map((offer) => {
+    const offers = rankedOffers(game, prices).map(({ offer, price, lowest }) => {
       const key = `${game.id}:${offer.store}`;
-      const price = prices[key];
       const pending = refreshing || refreshingOffers.has(key);
       const checked = price?.checked_at ? new Date(price.checked_at) : null;
       const title = !pending && checked && !Number.isNaN(checked.getTime())
         ? ` title="Last checked: ${escapeHtml(checked.toLocaleString())}"` : "";
-      return `
-      <div class="offer"><a class="store-name" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer"><span class="store-icon ${offer.store}">${offer.store === "steam" ? "S" : offer.store === "gog" ? "G" : "E"}</span>${storeName(offer.store)} <span class="external">↗</span></a>
-        <div class="offer-price"${title}>${priceMarkup(price, pending)}</div>
-        <button class="refresh-offer" data-refresh-offer="${game.id}" data-store="${offer.store}" title="Refresh ${storeName(offer.store)} price" aria-label="Refresh ${storeName(offer.store)} price for ${escapeHtml(game.title)}" ${pending ? "disabled" : ""}>${refreshIcon}</button>
-        ${game.offers.length > 1 ? `<button class="unlink" data-unlink="${game.id}" data-store="${offer.store}" title="Unlink ${storeName(offer.store)}" aria-label="Unlink ${storeName(offer.store)}">×</button>` : ""}
-      </div>`;
+      return `<div class="offer${lowest && !pending ? " best" : ""}"${title}>${priceMarkup(price, pending, offer)}</div>`;
     }).join("");
-    return `<article class="card"><div class="cover">${image}${saleLabel}<button class="remove" data-remove="${game.id}" aria-label="Remove ${escapeHtml(game.title)}" title="Remove game">×</button></div>
-      <div class="card-body"><div class="game-kicker">YOUR WISHLIST</div><h3>${escapeHtml(game.title)}</h3><div class="offers">${offers}</div>
-      ${game.offers.length < 3 ? `<button class="link-store" data-link="${game.id}">＋ Link another store listing</button>` : ""}</div></article>`;
+    const busy = refreshing || game.offers.some(({ store }) => refreshingOffers.has(`${game.id}:${store}`));
+    return `<article class="card"><div class="cover">${image}${saleLabel}</div>
+      <details class="card-menu" name="card-actions"><summary aria-label="Actions for ${escapeHtml(game.title)}">⋯</summary><div>
+        <button data-refresh-game="${game.id}" ${busy ? "disabled" : ""}>Refresh this game</button>
+        ${game.offers.length < 3 ? `<button data-link="${game.id}">Link a listing</button>` : ""}
+        ${game.offers.length > 1 ? game.offers.map(({ store }) => `<button data-unlink="${game.id}" data-store="${store}">Unlink ${storeName(store)} listing</button>`).join("") : ""}
+        <button data-remove="${game.id}">Remove from wishlist</button></div></details>
+      <div class="card-body"><h3>${escapeHtml(game.title)}</h3><div class="offers">${offers}</div></div></article>`;
   }).join("");
   schedulePriceAgeUpdate();
 }
@@ -154,6 +170,9 @@ async function load() {
   prices = data.prices || {};
   currentCountry = data.country;
   $("#country").value = data.country;
+  try {
+    $("#region-name").textContent = new Intl.DisplayNames(["en"], { type: "region" }).of(data.country);
+  } catch { $("#region-name").textContent = data.country; }
   render();
 }
 
@@ -237,7 +256,15 @@ function openSearch(game = null) {
 }
 
 $("#open-search").addEventListener("click", () => openSearch());
-$("#empty-search").addEventListener("click", () => openSearch());
+$("#collection-search").addEventListener("click", () => openSearch());
+$("#filter").addEventListener("input", render);
+$("#sale-only").addEventListener("change", render);
+$("#clear-filter").addEventListener("click", () => {
+  $("#filter").value = "";
+  $("#sale-only").checked = false;
+  render();
+  $("#filter").focus();
+});
 $("#close-search").addEventListener("click", () => $("#search-dialog").close());
 $("#refresh").addEventListener("click", refreshPrices);
 try {
@@ -256,10 +283,12 @@ function updateImportStore() {
   $("#import-status").textContent = "";
 }
 
-$("#open-import").addEventListener("click", () => {
+function openImport() {
   updateImportStore();
   $("#import-dialog").showModal();
-});
+}
+$("#open-import").addEventListener("click", openImport);
+$("#collection-import").addEventListener("click", openImport);
 $("#close-import").addEventListener("click", () => {
   $("#gog-source").value = "";
   $("#import-dialog").close();
@@ -308,6 +337,7 @@ $("#country-form").addEventListener("submit", async (event) => {
       notice("Region changed. Select Refresh prices to check prices.");
     }
     await load();
+    $("#region").open = false;
   } catch (error) { notice(error.message, true); }
 });
 
@@ -356,9 +386,27 @@ $("#results").addEventListener("click", async (event) => {
   }
 });
 
+$("body").addEventListener("click", (event) => {
+  const open = $(".card-menu[open]");
+  if (open && !open.contains(event.target)) open.open = false;
+});
+$("body").addEventListener("keydown", (event) => {
+  const open = event.target.closest(".card-menu[open]");
+  if (event.key === "Escape" && open) {
+    open.open = false;
+    open.querySelector("summary").focus();
+  }
+});
+
 $("#games").addEventListener("click", async (event) => {
-  const refresh = event.target.closest("[data-refresh-offer]");
-  if (refresh) return refreshOffer(Number(refresh.dataset.refreshOffer), refresh.dataset.store);
+  const menu = event.target.closest(".card-menu");
+  if (menu && event.target.closest("button")) menu.open = false;
+  const refresh = event.target.closest("[data-refresh-game]");
+  if (refresh) {
+    const game = games.find((entry) => entry.id === Number(refresh.dataset.refreshGame));
+    if (game) await Promise.all(game.offers.map(({ store }) => refreshOffer(game.id, store)));
+    return;
+  }
   const remove = event.target.closest("[data-remove]");
   const link = event.target.closest("[data-link]");
   const unlink = event.target.closest("[data-unlink]");
