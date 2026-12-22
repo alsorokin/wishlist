@@ -107,6 +107,28 @@ test("keeps priced listings in their original order when currencies differ", () 
   assert.deepEqual(offerOrder(offers, currentPrices), ["epic", "steam", "gog"]);
 });
 
+test("links cover and title to the top-ranked store", () => {
+  vm.runInContext(`
+    games = [{
+      id: 1,
+      title: "Game",
+      image: "https://cdn.example.com/game.jpg",
+      offers: [
+        { store: "steam", url: "https://store.example.com/steam" },
+        { store: "gog", url: "https://store.example.com/gog" }
+      ]
+    }];
+    prices = {
+      "1:steam": { status: "priced", currency: "USD", final: 2000, initial: 2000, discount: 0 },
+      "1:gog": { status: "free" }
+    };
+  `, context);
+  vm.runInContext("render()", context);
+  const html = elements.get("#games").innerHTML;
+  assert.match(html, /<a class="cover cover-link" href="https:\/\/store\.example\.com\/gog"/);
+  assert.match(html, /<a class="game-title-link" href="https:\/\/store\.example\.com\/gog"[^>]*><h3>Game<\/h3>/);
+});
+
 test("date added sorts newest first with an ID tie-breaker without mutating the list", () => {
   const list = [
     { id: 3, created_at: "2026-12-17 10:00:00" },

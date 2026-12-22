@@ -119,8 +119,17 @@ function render() {
   $("#games").innerHTML = sortedGames(visible, prices, $("#sort").value).map((game) => {
     const discount = largestDiscount(game, prices);
     const saleLabel = discount > 0 ? `<span class="sale-label">${escapeHtml(discount)}% off!</span>` : "";
-    const image = /^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>';
-    const offers = rankedOffers(game, prices).map(({ offer, price, lowest }) => {
+    const ranked = rankedOffers(game, prices);
+    const topOffer = ranked[0]?.offer;
+    const offerLink = topOffer ? ` href="${escapeHtml(topOffer.url)}" target="_blank" rel="noopener noreferrer"` : "";
+    const cover = `${/^https:\/\//.test(game.image) ? `<img src="${escapeHtml(game.image)}" alt="" loading="lazy">` : '<div class="image-placeholder">✳</div>'}${saleLabel}`;
+    const coverMarkup = offerLink
+      ? `<a class="cover cover-link"${offerLink}>${cover}</a>`
+      : `<div class="cover">${cover}</div>`;
+    const titleMarkup = offerLink
+      ? `<a class="game-title-link"${offerLink}><h3>${escapeHtml(game.title)}</h3></a>`
+      : `<h3>${escapeHtml(game.title)}</h3>`;
+    const offers = ranked.map(({ offer, price, lowest }) => {
       const key = `${game.id}:${offer.store}`;
       const pending = refreshing || refreshingOffers.has(key);
       const checked = price?.checked_at ? new Date(price.checked_at) : null;
@@ -129,13 +138,13 @@ function render() {
       return `<div class="offer${lowest && !pending ? " best" : ""}"${title}>${priceMarkup(price, pending, offer)}</div>`;
     }).join("");
     const busy = refreshing || game.offers.some(({ store }) => refreshingOffers.has(`${game.id}:${store}`));
-    return `<article class="card"><div class="cover">${image}${saleLabel}</div>
+    return `<article class="card">${coverMarkup}
       <details class="card-menu" name="card-actions"><summary aria-label="Actions for ${escapeHtml(game.title)}">⋯</summary><div>
         <button data-refresh-game="${game.id}" ${busy ? "disabled" : ""}>Refresh this game</button>
         ${game.offers.length < 3 ? `<button data-link="${game.id}">Link a listing</button>` : ""}
         ${game.offers.length > 1 ? game.offers.map(({ store }) => `<button data-unlink="${game.id}" data-store="${store}">Unlink ${storeName(store)} listing</button>`).join("") : ""}
         <button data-remove="${game.id}">Remove from wishlist</button></div></details>
-      <div class="card-body"><h3>${escapeHtml(game.title)}</h3><div class="offers">${offers}</div></div></article>`;
+      <div class="card-body">${titleMarkup}<div class="offers">${offers}</div></div></article>`;
   }).join("");
   schedulePriceAgeUpdate();
 }
