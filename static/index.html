@@ -9,11 +9,6 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand"><span class="brand-mark">✳</span> checkpoint<span class="brand-dot">.</span></div>
-    <span class="top-label">YOUR GAME WISHLIST</span>
-  </header>
-
   <main>
     <section class="intro" id="welcome" hidden>
       <div>
@@ -36,7 +31,10 @@
         </div>
       </div>
       <div class="toolbar">
-        <input id="filter" type="search" placeholder="Filter your wishlist…" aria-label="Filter your wishlist by title">
+        <label class="filter-field">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+          <input id="filter" type="search" placeholder="Filter your wishlist…" aria-label="Filter your wishlist by title">
+        </label>
         <label class="sale-filter"><input type="checkbox" id="sale-only"> On sale</label>
         <div class="sort-controls">
           <label for="sort">Sort by</label>
@@ -46,6 +44,11 @@
             <option value="alphabetical">Alphabetical</option>
           </select>
         </div>
+        <fieldset class="view-switch">
+          <legend>Wishlist layout</legend>
+          <label><input id="view-grid" type="radio" name="layout" value="grid" checked><span>Grid</span></label>
+          <label><input id="view-list" type="radio" name="layout" value="list"><span>List</span></label>
+        </fieldset>
         <div class="controls">
           <details id="region">
             <summary>Prices for <span id="region-name"></span></summary>
@@ -65,7 +68,7 @@
   </main>
   <footer><span>✳ &nbsp; CHECKPOINT</span><span>MADE FOR THE GAMES YOU CAN'T STOP THINKING ABOUT.</span></footer>
 
-  <dialog id="search-dialog">
+  <dialog id="search-dialog" aria-labelledby="dialog-title">
     <div class="dialog-heading"><div><div class="eyebrow muted">FIND YOUR NEXT FAVORITE</div><h2 id="dialog-title">Add a game</h2></div><button id="close-search" class="icon-button" aria-label="Close">×</button></div>
     <p id="dialog-description">Search Steam, GOG, and Epic Games. Exact title matches are linked automatically; you can also link editions manually.</p>
     <form id="search-form"><input id="search-input" placeholder="Search for a game..." minlength="2" maxlength="100" required autocomplete="off" aria-label="Game title"><button class="primary">Search</button></form>
@@ -73,8 +76,8 @@
     <div id="results"></div>
   </dialog>
 
-  <dialog id="import-dialog">
-    <div class="dialog-heading"><div><div class="eyebrow muted">BRING YOUR GAMES ALONG</div><h2>Import wishlist</h2></div><button id="close-import" class="icon-button" aria-label="Close">×</button></div>
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <div class="dialog-heading"><div><div class="eyebrow muted">BRING YOUR GAMES ALONG</div><h2 id="import-title">Import wishlist</h2></div><button id="close-import" class="icon-button" aria-label="Close">×</button></div>
     <p>Existing listings are skipped. Unique exact title matches in other stores are linked automatically, including on re-import; check that editions match.</p>
     <form id="import-form">
       <label for="import-store">Store</label>

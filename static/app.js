@@ -268,6 +268,12 @@ $("#clear-filter").addEventListener("click", () => {
 $("#close-search").addEventListener("click", () => $("#search-dialog").close());
 $("#refresh").addEventListener("click", refreshPrices);
 try {
+  if (localStorage.getItem("wishlist-layout") === "list") $("#view-list").checked = true;
+} catch {}
+$(".view-switch").addEventListener("change", (event) => {
+  try { localStorage.setItem("wishlist-layout", event.target.value); } catch {}
+});
+try {
   const savedSort = localStorage.getItem("wishlist-sort");
   if (["date", "sales", "alphabetical"].includes(savedSort)) $("#sort").value = savedSort;
 } catch {}
