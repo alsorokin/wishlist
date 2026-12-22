@@ -46,6 +46,26 @@ test("keeps other currencies and handles currencies without fractional units", (
   assert.match(markup({ status: "priced", currency: "CAD", initial: 299, final: 299, discount: 0 }), /CA\$2\.99/);
 });
 
+test("automatic sync detects missing and 6-hour-old prices", () => {
+  vm.runInContext(`
+    games = [
+      { id: 1, offers: [{ store: "steam" }] },
+      { id: 2, offers: [{ store: "gog" }] }
+    ];
+  `, context);
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  context.testNow = now;
+  vm.runInContext("var originalNow = Date.now; Date.now = () => testNow", context);
+  try {
+    vm.runInContext('prices = {"1:steam": { checked_at: new Date(testNow - 6 * 3600000).toISOString() }}', context);
+    assert.equal(vm.runInContext("pricesNeedSync()", context), true);
+    vm.runInContext('prices = {"1:steam": { checked_at: new Date(testNow - 6 * 3600000 + 1).toISOString() }, "2:gog": { checked_at: new Date(testNow).toISOString() }}', context);
+    assert.equal(vm.runInContext("pricesNeedSync()", context), false);
+  } finally {
+    vm.runInContext("Date.now = originalNow", context);
+  }
+});
+
 test("warns only when a checked price is more than 24 hours old", () => {
   const now = Date.parse("2026-12-22T12:00:00Z");
   context.testNow = now;

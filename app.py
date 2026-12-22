@@ -10,7 +10,7 @@ import threading
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -74,6 +74,11 @@ def country_code(value):
 def get_country(db):
     row = db.execute("SELECT value FROM settings WHERE key = 'country'").fetchone()
     return row["value"] if row else "US"
+
+
+def get_auto_sync(db):
+    row = db.execute("SELECT value FROM settings WHERE key = 'auto_sync'").fetchone()
+    return row["value"] == "true" if row else False
 
 
 def fetch_json(url, params):
@@ -573,7 +578,8 @@ class Handler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/wishlist":
                     country = get_country(db)
                     return self.send_json(200, {"country": country, "games": list_games(db),
-                                                "prices": list_cached_prices(db, country)})
+                                                "prices": list_cached_prices(db, country),
+                                                "auto_sync": get_auto_sync(db)})
                 offer_match = re.fullmatch(r"/api/prices/([0-9]+)/(steam|gog|epic)", parsed.path)
                 if offer_match:
                     game_id = int(offer_match.group(1))
@@ -612,10 +618,40 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"results": results, "errors": errors})
                 if parsed.path == "/api/prices":
                     country = get_country(db)
+                    stale_seconds = parsed.query and parse_qs(parsed.query).get("stale", [""])[0]
+                    stale_only = None
+                    if stale_seconds:
+                        try:
+                            stale_only = int(stale_seconds)
+                            if stale_only < 0:
+                                raise ValueError
+                        except (TypeError, ValueError):
+                            return self.send_json(400, {"error": "Invalid stale interval."})
                     offers = [dict(row) for row in db.execute(
                         "SELECT o.game_id, o.store, o.product_id, o.slug, g.title "
                         "FROM offers o JOIN games g ON g.id = o.game_id"
                     )]
+                    if stale_only is not None:
+                        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_only)
+                        stale_offers = []
+                        for offer in offers:
+                            row = db.execute(
+                                "SELECT checked_at FROM price_cache "
+                                "WHERE game_id = ? AND store = ? AND country = ?",
+                                (offer["game_id"], offer["store"], country),
+                            ).fetchone()
+                            if not row or not row["checked_at"]:
+                                stale_offers.append(offer)
+                                continue
+                            try:
+                                checked_at = datetime.fromisoformat(row["checked_at"])
+                                if checked_at.tzinfo is None:
+                                    checked_at = checked_at.replace(tzinfo=timezone.utc)
+                                if checked_at < cutoff:
+                                    stale_offers.append(offer)
+                            except (TypeError, ValueError):
+                                stale_offers.append(offer)
+                        offers = stale_offers
                     prices = {}
                     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                         futures = {pool.submit(check_price, offer, country): offer for offer in offers}
@@ -623,6 +659,8 @@ class Handler(BaseHTTPRequestHandler):
                             key = f"{offer['game_id']}:{offer['store']}"
                             price, attempted_at = future.result()
                             prices[key] = cache_price(db, offer["game_id"], offer, country, price, attempted_at)
+                    if stale_only is not None:
+                        prices = list_cached_prices(db, country)
                     return self.send_json(200, {"country": country, "prices": prices})
             static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}
@@ -655,8 +693,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/api/settings":
                     country = country_code(data.get("country"))
                     db.execute("INSERT OR REPLACE INTO settings VALUES ('country', ?)", (country,))
+                    if "auto_sync" in data:
+                        if not isinstance(data["auto_sync"], bool):
+                            raise ValueError("Automatic price sync must be enabled or disabled.")
+                        db.execute("INSERT OR REPLACE INTO settings VALUES ('auto_sync', ?)",
+                                   ("true" if data["auto_sync"] else "false",))
                     db.commit()
-                    return self.send_json(200, {"country": country})
+                    return self.send_json(200, {"country": country, "auto_sync": get_auto_sync(db)})
                 if self.path == "/api/games":
                     store, product_id, slug = valid_offer(data)
                     title, image = data.get("title"), data.get("image", "")

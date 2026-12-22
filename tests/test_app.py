@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import call, patch
@@ -235,6 +236,20 @@ class ApiTests(unittest.TestCase):
             with error:
                 return error.code, json.load(error)
 
+    def test_automatic_price_sync_setting(self):
+        status, wishlist = self.request("/api/wishlist")
+        self.assertEqual(status, 200)
+        self.assertFalse(wishlist["auto_sync"])
+
+        status, settings = self.request("/api/settings", {"country": "US", "auto_sync": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(settings["auto_sync"])
+        self.assertTrue(self.request("/api/wishlist")[1]["auto_sync"])
+
+        status, settings = self.request("/api/settings", {"country": "US", "auto_sync": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(settings["auto_sync"])
+
     def test_add_link_prices_region_and_remove(self):
         steam = {"store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": ""}
         gog = {"store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game"}
@@ -317,6 +332,27 @@ class ApiTests(unittest.TestCase):
         self.request(f"/api/games/{game_id}", method="DELETE")
         with app.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+
+    @patch("app.get_price")
+    def test_stale_bulk_refresh_only_checks_old_or_missing_prices(self, get_price):
+        game_id = self.request("/api/games", {
+            "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
+        })[1]["id"]
+        self.request(f"/api/games/{game_id}/offers", {
+            "store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game",
+        })
+        now = datetime.now(timezone.utc)
+        with app.connect() as db:
+            app.cache_price(db, game_id, {"store": "steam", "product_id": "10"}, "US",
+                            {"status": "free"}, (now - timedelta(hours=7)).isoformat())
+            app.cache_price(db, game_id, {"store": "gog", "product_id": "20"}, "US",
+                            {"status": "priced", "currency": "USD", "initial": 100, "final": 100, "discount": 0},
+                            now.isoformat())
+        get_price.return_value = {"status": "free"}
+        result = self.request("/api/prices?stale=21600")[1]["prices"]
+        self.assertEqual(get_price.call_count, 1)
+        self.assertEqual(result[f"{game_id}:steam"]["status"], "free")
+        self.assertEqual(result[f"{game_id}:gog"]["status"], "priced")
 
     def test_price_cache_rejects_out_of_order_or_replaced_offers(self):
         game_id = self.request("/api/games", {

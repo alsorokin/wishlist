@@ -6,6 +6,7 @@ const normalized = (title) => title.normalize("NFKC").toLowerCase().trim().repla
 const storeName = (store) => store === "steam" ? "Steam" : store === "gog" ? "GOG" : "Epic Games";
 const priceHour = 60 * 60 * 1000;
 const priceMaxAge = 24 * priceHour;
+const autoSyncAge = 6 * priceHour;
 let games = [];
 let prices = {};
 let results = [];
@@ -15,6 +16,7 @@ let refreshing = false;
 const refreshingOffers = new Map();
 let currentCountry = null;
 let staleTimer = null;
+let automaticPriceSync = false;
 
 async function api(path, options = {}) {
   const response = await fetch(path, options);
@@ -154,6 +156,21 @@ function schedulePriceAgeUpdate() {
   const now = Date.now();
   let nextExpiry = Infinity;
   let nextHour = Infinity;
+  let nextAutoSync = Infinity;
+  if (automaticPriceSync && !refreshing) {
+    for (const game of games) {
+      for (const offer of game.offers) {
+        const price = prices[`${game.id}:${offer.store}`];
+        if (price?.refresh_error) continue;
+        const checked = price?.checked_at ? Date.parse(price.checked_at) : NaN;
+        if (Number.isFinite(checked)) {
+          const expires = checked + autoSyncAge + 1;
+          if (expires > now) nextAutoSync = Math.min(nextAutoSync, expires);
+          else nextAutoSync = now;
+        }
+      }
+    }
+  }
   for (const price of Object.values(prices)) {
     if (!price?.checked_at || price.status === "error") continue;
     const checked = Date.parse(price.checked_at);
@@ -162,8 +179,12 @@ function schedulePriceAgeUpdate() {
     if (expires > now) nextExpiry = Math.min(nextExpiry, expires);
     else nextHour = Math.min(nextHour, checked + (Math.floor((now - checked) / priceHour) + 1) * priceHour);
   }
-  const nextUpdate = Math.min(nextExpiry, nextHour);
+  const nextUpdate = Math.min(nextExpiry, nextHour, nextAutoSync);
   staleTimer = Number.isFinite(nextUpdate) ? setTimeout(() => {
+    if (!refreshing && automaticPriceSync && pricesNeedSync()) {
+      refreshPrices(true);
+      return;
+    }
     if (Date.now() >= nextExpiry) return render();
     const currentTime = Date.now();
     document.querySelectorAll(".price-stale").forEach((label) => {
@@ -178,21 +199,36 @@ async function load() {
   games = data.games;
   prices = data.prices || {};
   currentCountry = data.country;
+  automaticPriceSync = data.auto_sync === true;
   $("#country").value = data.country;
+  $("#auto-sync").checked = automaticPriceSync;
   try {
     $("#region-name").textContent = new Intl.DisplayNames(["en"], { type: "region" }).of(data.country);
   } catch { $("#region-name").textContent = data.country; }
   render();
+  if (automaticPriceSync && pricesNeedSync()) await refreshPrices(true);
 }
 
-async function refreshPrices() {
+function pricesNeedSync() {
+  const now = Date.now();
+  return games.some((game) => game.offers.some(({ store }) => {
+    const price = prices[`${game.id}:${store}`];
+    if (price?.refresh_error) return false;
+    const checked = price?.checked_at;
+    const checkedTime = checked ? Date.parse(checked) : NaN;
+    return !Number.isFinite(checkedTime) || now - checkedTime >= autoSyncAge;
+  }));
+}
+
+async function refreshPrices(automatic = false) {
+  if (refreshing) return;
   const version = ++refreshVersion;
   refreshing = true;
   refreshingOffers.clear();
   render();
   $("#refresh").disabled = true;
   try {
-    const data = await api("/api/prices");
+    const data = await api(automatic ? "/api/prices?stale=21600" : "/api/prices");
     if (version !== refreshVersion) return;
     if (data.country !== currentCountry) {
       notice("Region changed in another session. Reload the page before checking prices.", true);
@@ -201,10 +237,10 @@ async function refreshPrices() {
     prices = data.prices;
     render();
     const failed = Object.values(prices).some((price) => price.status === "error" || price.refresh_error);
-    notice(failed ? "Some prices could not be refreshed; cached prices are shown where available."
+    if (!automatic) notice(failed ? "Some prices could not be refreshed; cached prices are shown where available."
       : `Prices checked for ${data.country} just now.`, failed);
   } catch (error) {
-    if (version === refreshVersion) notice(error.message, true);
+    if (version === refreshVersion && !automatic) notice(error.message, true);
   } finally {
     if (version === refreshVersion) {
       refreshing = false;
@@ -275,7 +311,7 @@ $("#clear-filter").addEventListener("click", () => {
   $("#filter").focus();
 });
 $("#close-search").addEventListener("click", () => $("#search-dialog").close());
-$("#refresh").addEventListener("click", refreshPrices);
+$("#refresh").addEventListener("click", () => refreshPrices(false));
 try {
   if (localStorage.getItem("wishlist-layout") === "list") $("#view-list").checked = true;
 } catch {}
@@ -342,7 +378,10 @@ $("#country-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const previousCountry = currentCountry;
-    const settings = await post("/api/settings", { country: $("#country").value });
+    const settings = await post("/api/settings", {
+      country: $("#country").value,
+      auto_sync: $("#auto-sync").checked,
+    });
     if (settings.country !== previousCountry) {
       ++refreshVersion;
       refreshing = false;
