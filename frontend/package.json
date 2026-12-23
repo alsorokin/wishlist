@@ -1,0 +1,25 @@
+{
+  "name": "checkpoint",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "types": "uv run --directory ../backend python -m app.openapi | openapi-typescript -o src/schema.d.ts",
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "openapi-typescript": "^7.13.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0",
+    "vitest": "^4.0.0",
+    "vue-tsc": "^3.2.0"
+  }
+}

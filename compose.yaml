@@ -1,0 +1,17 @@
+services:
+  checkpoint:
+    build: .
+    restart: unless-stopped
+    user: "${CHECKPOINT_UID:-1000}:${CHECKPOINT_GID:-1000}"
+    environment:
+      CHECKPOINT_ORIGIN: "${CHECKPOINT_ORIGIN:?Set the public HTTPS origin in .env}"
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:${CHECKPOINT_PORT:-8000}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

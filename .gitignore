@@ -2,3 +2,9 @@ __pycache__/
 *.py[cod]
 wishlist.db
 wishlist.db-*
+*.db
+*.db-*
+.env
+/data/
+backend/.venv/
+.pytest_cache/

@@ -1,17 +1,18 @@
 import io
 import concurrent.futures
-import json
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import call, patch
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
-import app
+from app import stores as app
+from app import prices
+from app.main import create_app
+from app.migrate import initialize, upgrade
 
 
 class StoreTests(unittest.TestCase):
@@ -41,7 +42,7 @@ class StoreTests(unittest.TestCase):
                 with lock:
                     active[store] -= 1
 
-        with patch("app.urlopen", side_effect=open_request), patch("app.build_opener") as opener:
+        with patch("app.stores.urlopen", side_effect=open_request), patch("app.stores.build_opener") as opener:
             opener.return_value.open.side_effect = open_request
             with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
                 futures = [
@@ -62,7 +63,7 @@ class StoreTests(unittest.TestCase):
                     future.result(timeout=5)
         self.assertEqual(peak, {"steam": 3, "gog": 1, "epic": 1})
 
-    @patch("app.fetch_graphql")
+    @patch("app.stores.fetch_graphql")
     def test_epic_search_and_validation(self, graphql):
         graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [{
             "id": "9064fdd49de04718abe631788ad5a759",
@@ -77,7 +78,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(graphql.call_args.args[1]["country"], "US")
         self.assertEqual(app.valid_offer(result[0])[0], "epic")
 
-    @patch("app.fetch_graphql")
+    @patch("app.stores.fetch_graphql")
     def test_epic_price_handles_currency_and_free_games(self, graphql):
         graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [{
             "id": "9064fdd49de04718abe631788ad5a759",
@@ -96,8 +97,8 @@ class StoreTests(unittest.TestCase):
         graphql.return_value["data"]["Catalog"]["searchStore"]["elements"][0]["price"]["totalPrice"]["originalPrice"] = 4999
         self.assertEqual(app.get_price(offer, "US")["status"], "free")
 
-    @patch("app.search_store")
-    @patch("app.fetch_json")
+    @patch("app.stores.search_store")
+    @patch("app.stores.fetch_json")
     def test_gog_import_uses_matching_catalog_cover_and_falls_back_to_logo(self, fetch, search):
         fetch.return_value = {"title": "Game", "slug": "game", "images": {
             "background": "//images-4.gog-statics.com/background.jpg",
@@ -114,14 +115,14 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(app.import_product("gog", "123", "US")["image"],
                          "https://images-4.gog-statics.com/logo.jpg")
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_gog_search_removes_colons_but_preserves_apostrophes(self, fetch):
         fetch.return_value = {"products": []}
         app.search_store("gog", "Wizard's Game: The Return", "US")
         self.assertEqual(fetch.call_args.args[1]["query"], "Wizard's Game  The Return")
 
-    @patch("app.build_opener")
-    @patch("app.fetch_json")
+    @patch("app.stores.build_opener")
+    @patch("app.stores.fetch_json")
     def test_steam_custom_profile_resolves_to_wishlist_id(self, fetch, opener):
         opener.return_value.open.return_value = io.BytesIO(
             b"<profile><steamID64>76561198000000000</steamID64></profile>"
@@ -132,7 +133,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(request.full_url, "https://steamcommunity.com/id/example/?xml=1")
         self.assertEqual(fetch.call_args.args[1]["steamid"], "76561198000000000")
 
-    @patch("app.build_opener")
+    @patch("app.stores.build_opener")
     def test_steam_custom_profile_rejects_bad_or_missing_identity(self, opener):
         for xml in (b"<response><error>Not found</error></response>", b"not xml",
                     b"<profile><steamID64>123</steamID64></profile>",
@@ -146,7 +147,7 @@ class StoreTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 app.steam_profile_id(source)
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_steam_wishlist_validates_id_and_empty_is_ambiguous(self, fetch):
         fetch.return_value = {"response": {"items": [{"appid": 10}, {"appid": 20}]}}
         ids, ambiguous = app.steam_wishlist("https://steamcommunity.com/profiles/76561198000000000/")
@@ -167,7 +168,7 @@ class StoreTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 app.gog_wishlist(invalid)
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_steam_price_uses_country_and_preserves_discount(self, fetch):
         fetch.return_value = {"10": {"success": True, "data": {"price_overview": {
             "currency": "EUR", "initial": 2000, "final": 500, "discount_percent": 75,
@@ -178,7 +179,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((result["final"], result["currency"], result["discount"]), (500, "EUR", 75))
         self.assertEqual(result["final_formatted"], "5,00€")
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_steam_missing_price_and_free_are_distinct(self, fetch):
         offer = {"store": "steam", "product_id": "10"}
         fetch.return_value = {"10": {"success": True, "data": {}}}
@@ -186,7 +187,7 @@ class StoreTests(unittest.TestCase):
         fetch.return_value = {"10": {"success": True, "data": {"is_free": True}}}
         self.assertEqual(app.get_price(offer, "US")["status"], "free")
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_gog_uses_store_currency_and_country(self, fetch):
         fetch.return_value = {"_embedded": {"prices": [
             {"currency": {"code": "EUR"}, "basePrice": "999 EUR", "finalPrice": "149 EUR"},
@@ -198,43 +199,18 @@ class StoreTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.old_db, cls.old_port = app.DB_PATH, app.PORT
-        app.DB_PATH = Path(cls.temp.name) / "test.db"
-        app.init_db()
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
-        app.PORT = cls.server.server_port
-        cls.base = f"http://127.0.0.1:{app.PORT}"
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.thread.join()
-        cls.server.server_close()
-        app.DB_PATH, app.PORT = cls.old_db, cls.old_port
-        cls.temp.cleanup()
-
     def setUp(self):
-        search_patch = patch("app.search_store", return_value=[])
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.engine = initialize(Path(temp) / "test.db")
+        self.client = self.enterContext(TestClient(create_app(self.engine), base_url="http://localhost:8000"))
+        search_patch = patch("app.stores.search_store", return_value=[])
         self.search_store = search_patch.start()
         self.addCleanup(search_patch.stop)
-        with app.connect() as db:
-            db.execute("DELETE FROM games")
-            db.execute("DELETE FROM settings")
 
     def request(self, path, body=None, method=None, headers=None):
-        request = Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
-                          method=method, headers=headers or ({"Content-Type": "application/json"} if body is not None else {}))
-        try:
-            with urlopen(request) as response:
-                return response.status, json.load(response)
-        except HTTPError as error:
-            with error:
-                return error.code, json.load(error)
+        response = self.client.request(method or ("POST" if body is not None else "GET"), path,
+                                       json=body, headers=headers)
+        return response.status_code, response.json()
 
     def test_automatic_price_sync_setting(self):
         status, wishlist = self.request("/api/wishlist")
@@ -263,7 +239,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(wishlist["country"], "DE")
         self.assertEqual(len(wishlist["games"]), 1)
         self.assertEqual(len(wishlist["games"][0]["offers"]), 2)
-        with patch("app.get_price", return_value={"status": "unavailable"}) as get_price:
+        with patch("app.stores.get_price", return_value={"status": "unavailable"}) as get_price:
             prices = self.request("/api/prices")[1]
             self.assertEqual(len(prices["prices"]), 2)
             self.assertTrue(all(call.args[1] == "DE" for call in get_price.call_args_list))
@@ -272,8 +248,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request(f"/api/games/{game_id}/offers/steam", method="DELETE")[0], 409)
         self.request(f"/api/games/{game_id}", method="DELETE")
         self.assertEqual(self.request("/api/wishlist")[1]["games"], [])
-        with app.connect() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM offers").fetchone()[0], 0)
+        with self.engine.connect() as db:
+            self.assertEqual(db.exec_driver_sql("SELECT COUNT(*) FROM wishlist_listings").scalar(), 0)
 
     def test_invalid_input_and_cross_origin_rejected(self):
         self.assertEqual(self.request("/api/settings", {"country": "USA"})[0], 400)
@@ -282,13 +258,13 @@ class ApiTests(unittest.TestCase):
             "Content-Type": "application/json", "Origin": "https://example.com",
         })[0], 403)
 
-    @patch("app.get_price")
+    @patch("app.stores.get_price")
     def test_single_price_refresh_only_fetches_requested_offer(self, get_price):
         steam = {"store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": ""}
         gog = {"store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game"}
         game_id = self.request("/api/games", steam)[1]["id"]
         self.request(f"/api/games/{game_id}/offers", gog)
-        get_price.return_value = {"status": "priced", "final": 500}
+        get_price.return_value = {"status": "priced", "final": 500, "initial": 500, "currency": "USD", "discount": 0}
         status, result = self.request(f"/api/prices/{game_id}/gog")
         self.assertEqual((status, result["key"], result["price"]["final"]), (200, f"{game_id}:gog", 500))
         get_price.assert_called_once_with(
@@ -298,7 +274,7 @@ class ApiTests(unittest.TestCase):
         get_price.side_effect = OSError("offline")
         self.assertEqual(self.request(f"/api/prices/{game_id}/steam")[1]["price"], {"status": "error"})
 
-    @patch("app.get_price")
+    @patch("app.stores.get_price")
     def test_price_cache_persists_per_region_and_preserves_failed_refresh(self, get_price):
         game_id = self.request("/api/games", {
             "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
@@ -307,7 +283,7 @@ class ApiTests(unittest.TestCase):
         get_price.return_value = {"status": "priced", "currency": "USD", "initial": 1000, "final": 500, "discount": 50}
         us_price = self.request(f"/api/prices/{game_id}/steam")[1]["price"]
         self.assertIn("checked_at", us_price)
-        app.init_db()
+        upgrade(self.engine)
         get_price.reset_mock()
         self.assertEqual(self.request("/api/wishlist")[1]["prices"][key], us_price)
         get_price.assert_not_called()
@@ -330,10 +306,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(refreshed["status"], "unavailable")
         self.assertNotIn("refresh_error", refreshed)
         self.request(f"/api/games/{game_id}", method="DELETE")
-        with app.connect() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM price_cache").fetchone()[0], 0)
+        self.assertEqual(self.request("/api/wishlist")[1]["prices"], {})
 
-    @patch("app.get_price")
+    @patch("app.stores.get_price")
     def test_stale_bulk_refresh_only_checks_old_or_missing_prices(self, get_price):
         game_id = self.request("/api/games", {
             "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
@@ -342,12 +317,13 @@ class ApiTests(unittest.TestCase):
             "store": "gog", "product_id": "20", "title": "Game", "image": "", "slug": "game",
         })
         now = datetime.now(timezone.utc)
-        with app.connect() as db:
-            app.cache_price(db, game_id, {"store": "steam", "product_id": "10"}, "US",
-                            {"status": "free"}, (now - timedelta(hours=7)).isoformat())
-            app.cache_price(db, game_id, {"store": "gog", "product_id": "20"}, "US",
+        with Session(self.engine) as db:
+            prices.cache_price(db, 1, game_id, {"store": "steam", "product_id": "10"}, "US",
+                            {"status": "free"}, now - timedelta(hours=7))
+            prices.cache_price(db, 1, game_id, {"store": "gog", "product_id": "20"}, "US",
                             {"status": "priced", "currency": "USD", "initial": 100, "final": 100, "discount": 0},
-                            now.isoformat())
+                            now)
+            db.commit()
         get_price.return_value = {"status": "free"}
         result = self.request("/api/prices?stale=21600")[1]["prices"]
         self.assertEqual(get_price.call_count, 1)
@@ -359,16 +335,17 @@ class ApiTests(unittest.TestCase):
             "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
         })[1]["id"]
         offer = {"store": "steam", "product_id": "10"}
-        with app.connect() as db:
-            new = app.cache_price(db, game_id, offer, "US", {"status": "free"}, "2026-01-02T00:00:00+00:00")
-            old = app.cache_price(db, game_id, offer, "US", {"status": "unavailable"}, "2026-01-01T00:00:00+00:00")
+        with Session(self.engine) as db:
+            now = datetime.now(timezone.utc)
+            new = prices.cache_price(db, 1, game_id, offer, "US", {"status": "free"}, now)
+            old = prices.cache_price(db, 1, game_id, offer, "US", {"status": "unavailable"}, now - timedelta(days=1))
             self.assertEqual(old, new)
-            wrong = app.cache_price(db, game_id, {"store": "steam", "product_id": "11"}, "US",
-                                    {"status": "unavailable"}, "2026-01-03T00:00:00+00:00")
+            wrong = prices.cache_price(db, 1, game_id, {"store": "steam", "product_id": "11"}, "US",
+                                    {"status": "unavailable"}, now + timedelta(days=1))
             self.assertEqual(wrong, {"status": "unavailable"})
-            self.assertEqual(app.list_cached_prices(db, "US")[f"{game_id}:steam"], new)
+            self.assertEqual(prices.list_cached_prices(db, 1, "US")[f"{game_id}:steam"], new)
 
-    @patch("app.get_price")
+    @patch("app.stores.get_price")
     def test_bulk_refresh_preserves_failed_prices_and_updates_other_stores(self, get_price):
         game_id = self.request("/api/games", {
             "store": "steam", "product_id": "10", "title": "Game", "image": "", "slug": "",
@@ -389,8 +366,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(prices[f"{game_id}:gog"]["status"], "unavailable")
         self.assertEqual(self.request("/api/wishlist")[1]["prices"], prices)
 
-    @patch("app.import_product")
-    @patch("app.steam_wishlist")
+    @patch("app.stores.import_product")
+    @patch("app.stores.steam_wishlist")
     def test_import_adds_links_skips_duplicates_and_reports_failures(self, source, product):
         existing = {"store": "gog", "product_id": "20", "title": "The Game", "image": "", "slug": "the_game"}
         self.assertEqual(self.request("/api/games", existing)[0], 201)
@@ -415,7 +392,7 @@ class ApiTests(unittest.TestCase):
             status, result = self.request("/api/import", {"store": "steam", "source": "76561198000000000"})
             self.assertEqual((result["added"], result["linked"], result["skipped"], result["failed"]), (0, 0, 3, 1))
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_import_ambiguous_title_stays_separate(self, product):
         for store, product_id, slug in [("gog", "1", "same"), ("steam", "2", "")]:
             self.request("/api/games", {"store": store, "product_id": product_id,
@@ -426,7 +403,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((status, result["added"], result["linked"]), (200, 1, 0))
         self.assertEqual(len(self.request("/api/wishlist")[1]["games"]), 3)
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_import_finds_matches_and_reimport_repairs_missing_listings(self, product):
         source = lambda value: (["10"], False)
         product.return_value = {"store": "steam", "product_id": "10",
@@ -447,7 +424,7 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(third["store_linked"], 0)
             self.search_store.assert_called_once_with("epic", "Wizardry: Proving Grounds", "US")
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_import_links_only_unique_unclaimed_exact_matches(self, product):
         product.side_effect = lambda store, product_id, country: {
             "store": store, "product_id": product_id, "title": "Same", "image": "", "slug": ""}
@@ -458,7 +435,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((result["added"], result["store_linked"]), (2, 0))
         self.assertTrue(all(len(game["offers"]) == 1 for game in self.request("/api/wishlist")[1]["games"]))
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_import_from_gog_searches_steam_without_linking_ambiguous_results(self, product):
         product.return_value = {"store": "gog", "product_id": "20", "title": "Game",
                                 "image": "", "slug": "game"}
@@ -474,7 +451,7 @@ class ApiTests(unittest.TestCase):
             call("epic", "Game", "US"),
         ])
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_import_does_not_steal_an_existing_store_listing(self, product):
         self.request("/api/games", {"store": "gog", "product_id": "20", "title": "Different title",
                                     "image": "", "slug": "game"})
@@ -492,7 +469,7 @@ class ApiTests(unittest.TestCase):
         with patch.dict(app.WISHLIST_SOURCES, {"steam": lambda source: (_ for _ in ()).throw(OSError("offline"))}):
             self.assertEqual(self.request("/api/import", {"store": "steam", "source": "id"})[0], 502)
 
-    @patch("app.fetch_json")
+    @patch("app.stores.fetch_json")
     def test_import_gog_wishlist_with_product_metadata(self, fetch):
         fetch.return_value = {"id": 123, "title": "GOG Game", "slug": "gog_game",
                               "images": {"background": "//images.gog.com/background.jpg",
@@ -505,7 +482,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(game["image"], "https://images.gog.com/cover.jpg")
         self.assertEqual(game["offers"][0]["url"], "https://www.gog.com/en/game/gog_game")
 
-    @patch("app.import_product")
+    @patch("app.stores.import_product")
     def test_reimport_replaces_only_the_old_gog_background(self, product):
         for product_id, image in [("1", "https://images-4.gog-statics.com/background.jpg"),
                                   ("2", "https://images-4.gog-statics.com/custom.jpg")]:
@@ -531,12 +508,12 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((status, result["added"], result["failed"]), (200, 0, 0))
         self.assertEqual(self.request("/api/import", {"store": "gog", "source": " " * (512 * 1024 + 1)})[0], 400)
 
-    @patch("app.search_store")
+    @patch("app.stores.search_store")
     def test_search_retains_results_when_one_store_fails(self, search):
         def result(store, term, country):
             if store == "gog":
                 raise OSError("offline")
-            return [{"store": store, "title": term}]
+            return [{"store": store, "title": term, "product_id": "123"}]
         search.side_effect = result
         status, data = self.request("/api/search?q=game")
         self.assertEqual(status, 200)
