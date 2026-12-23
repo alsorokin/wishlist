@@ -26,7 +26,23 @@ WISHLIST_DB=/absolute/new.db uv run python -m app migrate /absolute/legacy.db
 
 The target must not exist. Subsequent schema upgrades run through Alembic at startup. Before upgrading, make a consistent backup with `(cd backend && uv run python -m app backup /absolute/backup.db)` using a fresh destination. To restore, stop the app, keep the current database and any sidecars together elsewhere, and copy the backup into place. Protect backups like the live database: they may contain accounts and login sessions.
 
-## Self-hosting with existing Caddy
+## Self-hosting on Debian 13 with systemd
+
+For a small amd64 server with Python 3.13 and existing Caddy, run `./deploy/package-debian.sh` on the development machine. It builds the UI, bundles the locked production wheels and prints a checksum for `dist/checkpoint.tar.gz`. Transfer this archive separately from any database backup and verify its checksum on the server. No server-side npm, uv or Docker installation is required.
+
+Extract each release to a new root-owned directory under `/srv/checkpoint/releases/`. Point `/srv/checkpoint/current` at the active release. Install the bundled `checkpoint.service` in `/etc/systemd/system/` and set `CHECKPOINT_ORIGIN=https://games.example.com` in `/etc/checkpoint.env`, using the actual public origin. The service runs as the dedicated `checkpoint` system user and group and only listens on `127.0.0.1:8000`. Use the Caddy site below.
+
+For first setup, create `/var/lib/checkpoint` owned by `checkpoint:checkpoint` with mode `0700`. To import local data, install a snapshot as `checkpoint.db` there with the same owner and mode `0600` **before** creating the first account. Run these commands from `/srv/checkpoint/current/backend`:
+
+```sh
+sudo -u checkpoint env PYTHONPATH=/srv/checkpoint/current/packages WISHLIST_DB=/var/lib/checkpoint/checkpoint.db /usr/bin/python3 -Bs -m app create-user owner --claim-local
+sudo systemctl daemon-reload
+sudo systemctl enable --now checkpoint
+```
+
+Omit `--claim-local` for subsequent users. Before updates, use the same `sudo -u checkpoint env ... /usr/bin/python3 -Bs -m app` prefix with `backup /var/lib/checkpoint/backup.db` instead of `create-user ...`, selecting a fresh filename. Keep a protected copy off-server. Switch the release symlink, restart only `checkpoint`, and check `/api/session` over HTTPS. Keep the previous release and matching database backup for rollback.
+
+## Alternative: Docker Compose with existing Caddy
 
 On the server, install Docker with Compose. From the project root as a non-root user, create a private `data/` directory (`mkdir -m 700 data`). To bring over the local profile, copy a **backup of the new database** to `data/checkpoint.db` before starting anything. Make sure the directory and file belong to the account running the app. Create `.env` with the public HTTPS origin (no trailing slash) and the numeric values of `id -u` and `id -g`:
 

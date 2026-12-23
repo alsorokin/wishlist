@@ -6,5 +6,6 @@ wishlist.db-*
 *.db-*
 .env
 /data/
+/dist/
 backend/.venv/
 .pytest_cache/
