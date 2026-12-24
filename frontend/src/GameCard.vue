@@ -28,11 +28,11 @@ function closeMenu(focus = false) {
 </script>
 
 <template>
-  <article class="card">
+  <article class="card" :class="{ owned: game.owned_stores?.length }">
     <component :is="topLink ? 'a' : 'div'" class="cover" :class="{ 'cover-link': topLink }" v-bind="topLink ?? {}">
       <img v-if="game.image?.startsWith('https://')" :src="game.image" alt="" loading="lazy">
       <div v-else class="image-placeholder">✳</div>
-      <span v-if="discount" class="sale-label">{{ discount }}% off!</span>
+      <span v-if="!game.owned_stores?.length && discount" class="sale-label">{{ discount }}% off!</span>
     </component>
     <details ref="menu" class="card-menu" name="card-actions" @keydown.esc="closeMenu(true)">
       <summary :aria-label="`Actions for ${game.title}`">⋯</summary>
@@ -47,8 +47,17 @@ function closeMenu(focus = false) {
       </div>
     </details>
     <div class="card-body">
-      <a v-if="topLink" class="game-title-link" v-bind="topLink"><h3>{{ game.title }}</h3></a>
-      <h3 v-else>{{ game.title }}</h3>
+      <div>
+        <a v-if="topLink" class="game-title-link" v-bind="topLink"><h3>{{ game.title }}</h3></a>
+        <h3 v-else>{{ game.title }}</h3>
+        <p v-if="game.owned_stores?.length" class="owned-stores">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="8" fill="currentColor" />
+            <path d="m4 8 3 3 5-6" fill="none" stroke="var(--lime)" stroke-width="2" stroke-linejoin="round" />
+          </svg>
+          Owned on {{ game.owned_stores.map(store => storeName[store]).join(', ') }}
+        </p>
+      </div>
       <div class="offers">
         <OfferPrice v-for="entry in ranked" :key="entry.key" :price="entry.price" :offer="entry.offer"
           :lowest="entry.lowest" :now="now" :pending="refreshing || pending.has(entry.key)" />
@@ -56,3 +65,35 @@ function closeMenu(focus = false) {
     </div>
   </article>
 </template>
+
+<style scoped>
+.cover::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(#080a1233, #080a124d 55%, #080a12b3);
+  pointer-events: none;
+}
+.owned .cover::before {
+  background: linear-gradient(#ffffff33, #ffffff4d 55%, #ffffff80);
+}
+.owned-stores {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: calc(100% - 64px);
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--lime);
+  color: #171a13;
+  box-shadow: 0 2px 8px #0005;
+  font-size: 14px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.owned-stores svg { flex-shrink: 0; }
+</style>

@@ -71,7 +71,7 @@ def create_app(engine, *, origin=None, port=8000, dist=None):
                 or headers.get("sec-fetch-site") == "cross-site" and request.url.path.startswith("/api/")):
             return JSONResponse({"error": "Invalid origin."}, 403)
         if request.method == "POST":
-            limit = 1024 * 1024 if request.url.path == "/api/import" else 65536
+            limit = 1024 * 1024 if request.url.path in ("/api/import", "/api/library/import") else 65536
             length = headers.get("content-length", "")
             if not length.isdecimal() or len(length) > 9 or not 0 < int(length) <= limit:
                 return JSONResponse({"error": "Invalid request size."}, 400)

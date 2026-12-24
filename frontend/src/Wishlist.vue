@@ -5,12 +5,14 @@ import { largestDiscount, sortedGames, type Sort } from './prices'
 import { useWishlist } from './useWishlist'
 import SearchDialog from './SearchDialog.vue'
 import ImportDialog from './ImportDialog.vue'
+import LibraryDialog from './LibraryDialog.vue'
 import GameCard from './GameCard.vue'
 
 const { games, prices, settings, loaded, message, now, refreshing, pending,
   notice, load, refresh, refreshGame, saveSettings, remove } = useWishlist()
 const search = useTemplateRef('search')
 const importer = useTemplateRef('importer')
+const library = useTemplateRef('library')
 const region = useTemplateRef('region')
 const filter = useTemplateRef('filter')
 const draft = ref({ ...settings.value })
@@ -87,7 +89,11 @@ onUnmounted(() => document.removeEventListener('click', closeOutsideMenu))
       <div class="eyebrow"><span class="live-dot"></span> YOUR NEXT ADVENTURE AWAITS</div>
       <h1>All your games.<br><em>One little list.</em></h1>
       <p>Keep track of the games you want, and see what they cost across your favorite stores.</p>
-      <button class="primary" id="open-search" @click="search?.open()">＋ &nbsp; Add a game</button> <button class="secondary" id="open-import" @click="importer?.open()">↓ &nbsp; Import wishlist</button>
+      <div class="actions">
+        <button class="primary" id="open-search" @click="search?.open()">＋ &nbsp; Add a game</button>
+        <button class="secondary" id="open-import" @click="importer?.open()">↓ &nbsp; Import wishlist</button>
+        <button class="secondary" id="open-library" @click="library?.open()">Library</button>
+      </div>
     </div>
     <div class="intro-art" aria-hidden="true"><span>✦</span><strong>WISHLIST<br>MODE<br>ON<span>.</span></strong><small>GOOD GAMES AHEAD ↗</small></div>
   </section>
@@ -99,6 +105,7 @@ onUnmounted(() => document.removeEventListener('click', closeOutsideMenu))
       <div class="actions">
         <button class="primary" id="collection-search" @click="search?.open()">＋ &nbsp; Add a game</button>
         <button class="secondary" id="collection-import" @click="importer?.open()">Import wishlist</button>
+        <button class="secondary" id="collection-library" @click="library?.open()">Library</button>
       </div>
     </div>
     <div class="toolbar">
@@ -147,4 +154,5 @@ onUnmounted(() => document.removeEventListener('click', closeOutsideMenu))
   </section>
   <SearchDialog ref="search" :reload="load" @warning="notice($event, true)" />
   <ImportDialog ref="importer" :reload="load" @notice="notice" />
+  <LibraryDialog ref="library" :reload="load" :wishlist="games" />
 </template>

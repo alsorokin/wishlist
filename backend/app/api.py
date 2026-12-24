@@ -6,8 +6,9 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
-from . import auth, prices, schemas, stores, wishlist
+from . import auth, library, prices, schemas, stores, wishlist
 from .imports import import_wishlist
+from .library_import import import_games as import_owned_games
 from .models import Profile, WishlistEntry, WishlistListing
 from .schemas import Store
 
@@ -24,6 +25,19 @@ class Settings(BaseModel):
 class ImportRequest(BaseModel):
     store: Literal["steam", "gog"]
     source: str
+
+
+class LibraryImportRequest(BaseModel):
+    store: Store
+    source: Literal["manual", "export"] = "manual"
+    titles: str = Field(max_length=512 * 1024)
+    include_dlc: StrictBool = False
+
+
+class LibraryMatchRequest(BaseModel):
+    record_id: int = Field(ge=1)
+    entry_id: int = Field(ge=1)
+    status: Literal["confirmed", "dismissed"]
 
 
 class Listing(BaseModel):
@@ -99,6 +113,51 @@ def import_games(data: ImportRequest, db: DB, user: User) -> schemas.ImportResul
         return import_wishlist(db, user.id, user.country, data.store, data.source)
     except (OSError, KeyError, TypeError, AttributeError):
         raise HTTPException(502, "Could not import the wishlist. Check your access and try again.") from None
+
+
+@router.get("/library")
+def get_library(db: DB, user: User) -> schemas.LibrarySnapshot:
+    return library.snapshot(db, user.id)
+
+
+@router.post("/library/import")
+def import_library(data: LibraryImportRequest, db: DB, user: User) -> schemas.LibraryImportResult:
+    return import_owned_games(db, user.id, data.store, data.source, data.titles, include_dlc=data.include_dlc)
+
+
+@router.post("/library/matches")
+def set_library_match(data: LibraryMatchRequest, db: DB, user: User) -> dict:
+    library.set_match(db, user.id, data.record_id, data.entry_id, data.status)
+    db.commit()
+    return {"ok": True}
+
+
+@router.delete("/library/matches/{record_id}/{entry_id}")
+def remove_library_match(record_id: int, entry_id: int, db: DB, user: User) -> dict:
+    library.remove_match(db, user.id, record_id, entry_id)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/library/merge/{record_id}/{other_id}")
+def merge_library(record_id: int, other_id: int, db: DB, user: User) -> dict:
+    library.merge(db, user.id, record_id, other_id)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/library/claims/{claim_id}/split")
+def split_library_claim(claim_id: int, db: DB, user: User) -> dict:
+    library.change_claim(db, user.id, claim_id, split=True)
+    db.commit()
+    return {"ok": True}
+
+
+@router.delete("/library/claims/{claim_id}")
+def remove_library_claim(claim_id: int, db: DB, user: User) -> dict:
+    library.change_claim(db, user.id, claim_id)
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/games", status_code=201)

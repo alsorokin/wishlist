@@ -45,6 +45,7 @@ dialog{width:min(640px,calc(100% - 32px));max-height:85vh;background:#1a1d27;col
 .wishlist:has(#view-list:checked) .cover{border-radius:4px}.wishlist:has(#view-list:checked) .sale-label{display:none}
 .wishlist:has(#view-list:checked) .card-body{padding:0;display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,3fr);align-items:center;gap:16px}
 .wishlist:has(#view-list:checked) .card h3{margin:0;font-size:16px}
+.wishlist:has(#view-list:checked) .owned-stores{position:static;max-width:100%;margin-top:6px;padding:4px 7px;font-size:12px}
 .wishlist:has(#view-list:checked) .offers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .wishlist:has(#view-list:checked) .offer{align-content:center;border:0;padding:0}.wishlist:has(#view-list:checked) .deal{flex-basis:100%}.wishlist:has(#view-list:checked) .price-meta{text-align:left}
 @media(max-width:900px){.wishlist:has(#view-list:checked) .card-body{grid-template-columns:1fr;gap:6px}}

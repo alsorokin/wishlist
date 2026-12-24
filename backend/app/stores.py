@@ -16,6 +16,7 @@ def fetch_json(url, params):
         "store.steampowered.com": "steam",
         "api.steampowered.com": "steam",
         "api.gog.com": "gog",
+        "gamesdb.gog.com": "gog",
         "catalog.gog.com": "gog",
     }.get(host)
     if not store:

@@ -3,7 +3,7 @@ from collections import defaultdict
 from sqlalchemy import select, text
 from sqlalchemy.dialects.sqlite import insert
 
-from . import stores
+from . import library, stores
 from .models import StoreProduct, WishlistEntry, WishlistListing
 
 
@@ -15,11 +15,13 @@ def snapshot(db, profile_id):
         .where(WishlistEntry.profile_id == profile_id)
         .order_by(WishlistEntry.id.desc(), StoreProduct.store)
     )
+    owned = library.owned_stores(db, profile_id)
     games = {}
     for entry, product in rows:
         game = games.setdefault(entry.id, {
             "id": entry.id, "title": entry.title, "image": entry.image,
             "created_at": entry.created_at.isoformat(" "), "offers": [],
+            "owned_stores": owned.get(entry.id, []),
         })
         offer = {"store": product.store, "product_id": product.product_id, "slug": product.slug}
         game["offers"].append({**offer, "url": stores.store_url(offer)})

@@ -40,7 +40,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now checkpoint
 ```
 
-Omit `--claim-local` for subsequent users. Before updates, use the same `sudo -u checkpoint env ... /usr/bin/python3 -Bs -m app` prefix with `backup /var/lib/checkpoint/backup.db` instead of `create-user ...`, selecting a fresh filename. Keep a protected copy off-server. Switch the release symlink, restart only `checkpoint`, and check `/api/session` over HTTPS. Keep the previous release and matching database backup for rollback.
+Omit `--claim-local` for subsequent users.
+
+### Updating an existing installation
+
+From the development machine, use your SSH alias or `user@host`:
+
+```sh
+./deploy/update.sh YOUR_SERVER
+```
+
+Set `CHECKPOINT_HOST` in your shell to omit the argument. The script packages the current working tree, uploads it over SSH, verifies the checksum, backs up the server database, atomically switches the release symlink, restarts only `checkpoint` and checks `/api/session` over HTTPS. It may prompt for sudo on the server. It does not update the systemd unit or Caddy configuration.
+
+Keep a protected copy of the timestamped backup off-server. If startup fails, check `sudo journalctl -u checkpoint -n 50`. The script prints the previous release and backup paths; rollback is manual because the new release may already have migrated the database. Stop Checkpoint before restoring the matching database and release together.
 
 ## Alternative: Docker Compose with existing Caddy
 
@@ -85,6 +97,18 @@ Keep Caddy's default Host forwarding. Use one app process and a local filesystem
 The app uses public, undocumented store endpoints; they can change, rate-limit requests, or return different availability based on region. Requests are limited to three concurrent connections per store per app process; this does not guarantee avoidance of rate limits. Steam, GOG, and Epic Games may use different currencies. Epic Games wishlist import is not available because the store does not expose a supported public wishlist import endpoint. Prices are formatted consistently without converting currencies or claiming one store is cheaper. Country codes are checked for format, not whether a store supports that region.
 
 Notifications are not included.
+
+## Importing owned games
+
+Open **Library → Import**. Pick a store and paste one title per line, or choose an export:
+
+- **Steam:** paste the JSON response from [GetOwnedGames](https://partner.steamgames.com/doc/webapi/IPlayerService#GetOwnedGames) with `include_appinfo` enabled. Checkpoint does not make this authenticated request. Paste only the response, never a URL or API key.
+- **GOG:** sign in on GOG and open [owned games](https://embed.gog.com/user/data/games). Paste the JSON with the `owned` array. Checkpoint looks up the IDs in GOG's public catalog and imports games and packs. Each pack stays a single product. Select **Include DLC** to add downloadable content too. Skipped DLC is counted separately from unresolved products. Re-importing with the option off never removes existing DLC.
+- **Epic Games:** if you use [Legendary](https://github.com/derrod/legendary), paste the output of `legendary list-games --csv` including the header. Rows marked as DLC are skipped. This is not a purchase-history import.
+
+Imports are private, additive and potentially incomplete. There is no automatic library sync. Repeated manual titles are deduplicated per store, ignoring case and differences in spacing. Exports stay separate from manual titles. Never paste store credentials. The limits are 10,000 games, 524,288 characters and 1 MiB per request.
+
+**Review** shows exact title suggestions, including multiple editions. Confirming adds an ownership label, not a price listing. Matching Steam or GOG product IDs take precedence automatically; Epic app names are not offer IDs. Use **Manage** to match different titles, combine library games, separate sources or remove incorrect ownership. You can undo confirmations and dismissals. Deleting a wishlist entry leaves the library intact.
 
 ## Tests
 

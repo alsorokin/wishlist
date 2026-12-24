@@ -5,9 +5,11 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -98,3 +100,62 @@ class RegionalPrice(Base):
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     refresh_failed: Mapped[bool] = mapped_column(default=False)
+
+
+class LibraryRecord(Base):
+    __tablename__ = "library_records"
+    __table_args__ = (UniqueConstraint("profile_id", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"))
+    title: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class LibraryClaim(Base):
+    __tablename__ = "library_claims"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["profile_id", "record_id"],
+            ["library_records.profile_id", "library_records.id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("store IN ('steam', 'gog', 'epic')"),
+        UniqueConstraint("profile_id", "store", "source", "source_identity"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column()
+    record_id: Mapped[int]
+    store: Mapped[str]
+    source: Mapped[str]
+    source_identity: Mapped[str]
+    title: Mapped[str]
+    normalized_title: Mapped[str]
+    product_id: Mapped[str | None] = mapped_column(nullable=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class LibraryMatch(Base):
+    __tablename__ = "library_matches"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["profile_id", "record_id"],
+            ["library_records.profile_id", "library_records.id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["profile_id", "entry_id"],
+            ["wishlist_entries.profile_id", "wishlist_entries.id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("status IN ('confirmed', 'dismissed')"),
+        Index("one_confirmation", "profile_id", "record_id", unique=True,
+              sqlite_where=text("status = 'confirmed'")),
+    )
+
+    profile_id: Mapped[int] = mapped_column(primary_key=True)
+    record_id: Mapped[int] = mapped_column(primary_key=True)
+    entry_id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(default="confirmed")

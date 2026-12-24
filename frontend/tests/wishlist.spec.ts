@@ -31,6 +31,81 @@ async function start(page: Page, initial: Partial<State> = {},
   return calls
 }
 
+test('GOG DLC can be added on retry without pasting the export again', async ({ page }) => {
+  const titles = '{"owned":[10,20]}'
+  let attempts = 0
+  await start(page, {}, call => {
+    if (call.path === '/api/library') return { games: [], matches: [] }
+    if (call.path === '/api/library/import') {
+      expect(call.body).toEqual({ store: 'gog', source: 'export', titles, include_dlc: attempts > 0 })
+      attempts++
+      return { added: 1, skipped: attempts - 1, excluded_dlc: attempts === 1 ? 1 : 0, failed: 0 }
+    }
+  })
+  await page.locator('#open-library').click()
+  const dialog = page.locator('#library-dialog')
+  await dialog.locator('#library-store').selectOption('gog')
+  await dialog.getByLabel('Source').selectOption('export')
+  await dialog.locator('textarea').fill(titles)
+  await dialog.getByText('Import owned games').click()
+  await expect(dialog.getByRole('status')).toContainText('DLC skipped: 1')
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Import', exact: true }).click()
+  await expect(dialog.locator('textarea')).toHaveValue(titles)
+  await dialog.getByLabel('Include DLC').check()
+  await dialog.getByText('Import owned games').click()
+  await expect(dialog.getByRole('status')).toHaveText('Added 1 · Already present: 1')
+})
+
+test('imports a library on mobile, reviews ownership and shows it in list mode', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 })
+  let imported = false
+  let confirmed = false
+  await start(page, { games: [game(1, 'Heavy Rain', ['steam'])], prices: { '1:steam': priced(1500, 25) } }, (call, state) => {
+    if (call.path === '/api/library') return imported ? {
+      games: [{ id: 42, title: 'Heavy Rain', claims: [{ id: 2, store: 'gog', source: 'manual', title: 'Heavy Rain' }] }],
+      matches: [{ entry_id: 1, record_id: 42, title: 'Heavy Rain', status: confirmed ? 'confirmed' : 'pending' }],
+    } : { games: [], matches: [] }
+    if (call.path === '/api/library/import') {
+      expect(call.body).toEqual({ store: 'gog', source: 'manual', titles: 'Heavy Rain' })
+      imported = true
+      return { added: 1, skipped: 0, excluded_dlc: 0, failed: 0 }
+    }
+    if (call.path === '/api/library/matches') {
+      expect(call.body).toEqual({ record_id: 42, entry_id: 1, status: 'confirmed' })
+      confirmed = true
+      state.games[0].owned_stores = ['gog']
+      return { ok: true }
+    }
+  })
+  await expect(page.locator('.sale-label')).toHaveText('25% off!')
+  await page.locator('#collection-library').click()
+  const dialog = page.locator('#library-dialog')
+  await dialog.locator('#library-store').selectOption('gog')
+  const input = dialog.locator('textarea')
+  await expect(input).toHaveCSS('background-color', 'rgb(32, 35, 45)')
+  await input.fill('Heavy Rain')
+  await dialog.getByText('Import owned games').click()
+  await expect(dialog.getByRole('status')).toContainText('Added 1')
+  await dialog.getByText('Review · 1').click()
+  await expect(dialog.getByText(/Possible match/)).toContainText('Steam #10')
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await dialog.getByText('Confirm', { exact: true }).click()
+  await expect(dialog.getByText('Nothing to review.')).toBeVisible()
+  await dialog.getByLabel('Close').click()
+  await expect(page.locator('.sale-label')).toHaveCount(0)
+  await expect(page.locator('.offer .discount')).toHaveText('−25%')
+  const badge = page.locator('.owned-stores')
+  const cover = page.locator('.cover')
+  const coverBox = await cover.boundingBox()
+  expect(await badge.boundingBox()).toMatchObject({ x: coverBox!.x + 10, y: coverBox!.y + 10 })
+  await expect(cover.evaluate(el => getComputedStyle(el, '::before').backgroundImage)).resolves.toContain('gradient')
+  await page.locator('label:has(#view-list)').click()
+  await expect(badge).toHaveText('Owned on GOG')
+  await expect(badge).toHaveCSS('position', 'static')
+  await expect(page.locator('.offer')).toHaveCount(1)
+})
+
 test('shows cached sales, age and best links, then refreshes just the selected game', async ({ page }) => {
   const checked_at = new Date(Date.now() - 27.5 * 3600000).toISOString()
   const cached = { ...priced(800, 60), checked_at, refresh_error: true, final_formatted: '$8.00 USD' }

@@ -28,6 +28,7 @@ class Game(TypedDict):
     image: str
     created_at: str
     offers: list[Offer]
+    owned_stores: NotRequired[list[Store]]
 
 
 class PriceState(TypedDict):
@@ -80,3 +81,38 @@ class ImportResult(TypedDict):
     cover_failed: int
     match_failed: int
     ambiguous_empty: bool
+
+
+class LibraryClaim(TypedDict):
+    id: int
+    store: Store
+    source: Literal["manual", "export"]
+    title: str
+    product_id: str | None
+
+
+class LibraryRecord(TypedDict):
+    id: int
+    title: str
+    created_at: str
+    claims: list[LibraryClaim]
+
+
+class LibraryMatch(TypedDict):
+    record_id: int
+    entry_id: int
+    title: str
+    status: Literal["pending", "confirmed", "dismissed", "direct", "confirmed_direct", "conflict", "overridden"]
+
+
+class LibrarySnapshot(TypedDict):
+    games: list[LibraryRecord]
+    matches: list[LibraryMatch]
+
+
+class LibraryImportResult(TypedDict):
+    added: int
+    skipped: int
+    excluded_dlc: int
+    failed: int
+    unresolved_ids: NotRequired[list[str]]
