@@ -97,6 +97,18 @@ class StoreTests(unittest.TestCase):
         graphql.return_value["data"]["Catalog"]["searchStore"]["elements"][0]["price"]["totalPrice"]["originalPrice"] = 4999
         self.assertEqual(app.get_price(offer, "US")["status"], "free")
 
+    @patch("app.stores.fetch_graphql")
+    def test_epic_zero_price_before_and_after_offer_starts(self, graphql):
+        offer = {"store": "epic", "product_id": "7463adc01f5743f68f19f694f1c00d2f", "title": "Nivalis Nights"}
+        price = {"discountPrice": 0, "originalPrice": 0, "currencyCode": "USD"}
+        item = {"id": offer["product_id"], "effectiveDate": "2099-01-01T00:00:00.000Z",
+                "price": {"totalPrice": price}}
+        graphql.return_value = {"data": {"Catalog": {"searchStore": {"elements": [item]}}}}
+        self.assertEqual(app.get_price(offer, "US"), {"status": "unavailable"})
+        self.assertIn("effectiveDate", graphql.call_args.args[0])
+        item["effectiveDate"] = "2020-01-01T00:00:00.000Z"
+        self.assertEqual(app.get_price(offer, "US"), {"status": "free"})
+
     @patch("app.stores.search_store")
     @patch("app.stores.fetch_json")
     def test_gog_import_uses_matching_catalog_cover_and_falls_back_to_logo(self, fetch, search):
@@ -507,6 +519,19 @@ class ApiTests(unittest.TestCase):
         status, result = self.request("/api/import", {"store": "gog", "source": '{"wishlist":{}}' + " " * 20000})
         self.assertEqual((status, result["added"], result["failed"]), (200, 0, 0))
         self.assertEqual(self.request("/api/import", {"store": "gog", "source": " " * (512 * 1024 + 1)})[0], 400)
+
+    def test_search_ranks_exact_titles_before_other_stores_fuzzy_matches(self):
+        titles = {"steam": ["Nivalis Nights"], "gog": ["Tavern Legends", "Hotel Magnate"],
+                  "epic": ["Nivalis Nights"]}
+        self.search_store.side_effect = lambda store, term, country: [
+            {"store": store, "title": title, "product_id": str(i)} for i, title in enumerate(titles[store])
+        ]
+        status, data = self.request("/api/search?q=nivalis%20%20nights")
+        self.assertEqual(status, 200)
+        self.assertEqual([(item["store"], item["title"]) for item in data["results"]], [
+            ("steam", "Nivalis Nights"), ("epic", "Nivalis Nights"),
+            ("gog", "Tavern Legends"), ("gog", "Hotel Magnate"),
+        ])
 
     @patch("app.stores.search_store")
     def test_search_retains_results_when_one_store_fails(self, search):

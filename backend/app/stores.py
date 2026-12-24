@@ -3,6 +3,7 @@ import re
 import threading
 import unicodedata
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
@@ -227,7 +228,7 @@ def get_price(offer, country):
         }
     if store == "epic":
         data = fetch_graphql(
-            """query Price($keywords:String,$count:Int,$country:String!,$locale:String){Catalog{searchStore(keywords:$keywords,count:$count,country:$country,locale:$locale){elements{id price(country:$country){totalPrice{discountPrice originalPrice currencyCode currencyInfo{decimals}}}}}}}""",
+            """query Price($keywords:String,$count:Int,$country:String!,$locale:String){Catalog{searchStore(keywords:$keywords,count:$count,country:$country,locale:$locale){elements{id effectiveDate price(country:$country){totalPrice{discountPrice originalPrice currencyCode currencyInfo{decimals}}}}}}}""",
             {"keywords": offer.get("title") or offer.get("slug") or product_id,
              "count": 12, "country": country, "locale": "en-US"},
         )
@@ -246,9 +247,12 @@ def get_price(offer, country):
         initial = int(price["originalPrice"]) * 100 // factor
         final = int(price["discountPrice"]) * 100 // factor
         currency = price["currencyCode"]
-        if initial == 0 or final == 0:
-            if final == 0:
-                return {"status": "free"}
+        if final == 0:
+            # Epic uses zero as a placeholder for coming-soon offers.
+            effective = element.get("effectiveDate")
+            if effective and datetime.fromisoformat(effective) > datetime.now(timezone.utc):
+                return {"status": "unavailable"}
+            return {"status": "free"}
         discount = round((initial - final) * 100 / initial) if initial else 0
         return {"status": "priced", "currency": currency,
                 "initial": initial, "final": final, "discount": discount}

@@ -88,6 +88,8 @@ def search(q: str, user: User):
                 results.extend(future.result())
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 errors.append(store)
+    normalized_term = stores.normalized_title(term)
+    results.sort(key=lambda item: stores.normalized_title(item["title"]) != normalized_term)
     return {"results": results, "errors": errors}
 
 
